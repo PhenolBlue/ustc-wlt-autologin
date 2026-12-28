@@ -1,22 +1,30 @@
 ﻿<#
 .SYNOPSIS
-    USTC WLT AutoLogin 离线自动化安全与回归测试套件
+    USTC WLT AutoLogin 严格离线自动化安全与回归测试套件
 .DESCRIPTION
-    使用虚构凭据、本地回环 Mock 服务器与独立临时目录执行完整测试。
-    绝不读取或修改真实 config.json，绝不向真实网络通服务器发送请求。
+    使用虚构凭据、本地回环 Mock 服务器、全拦截离线 DNS 桩与独立临时目录执行完整测试。
+    绝不产生外部 DNS 请求、外部 TCP 连接或真实认证请求，绝不接触真实 config.json。
+.PARAMETER TargetScriptPath
+    可选，被测脚本路径（默认仓库根目录下的 wlt_auto_login.ps1；亦可用于隔离变异测试）。
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run_tests.ps1
 #>
 
 [CmdletBinding()]
-param()
+param(
+    [string]$TargetScriptPath = ""
+)
 
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 $TestsDir = if (-not [string]::IsNullOrEmpty($PSScriptRoot)) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $RepoRoot = Split-Path -Parent $TestsDir
-$TargetScript = Join-Path $RepoRoot "wlt_auto_login.ps1"
+$TargetScript = if (-not [string]::IsNullOrWhiteSpace($TargetScriptPath)) {
+    [System.IO.Path]::GetFullPath($TargetScriptPath)
+} else {
+    Join-Path $RepoRoot "wlt_auto_login.ps1"
+}
 
 $TempRoot = Join-Path $env:TEMP ("wlt_test_suite_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TempRoot -Force | Out-Null
@@ -24,6 +32,8 @@ New-Item -ItemType Directory -Path $TempRoot -Force | Out-Null
 $script:Passed = 0
 $script:Failed = 0
 $script:Failures = New-Object System.Collections.ArrayList
+$script:ExternalDnsViolations = 0
+$script:MockDnsTable = @{}
 
 function Assert-Test {
     param(
@@ -88,7 +98,9 @@ function Start-MockHttpServer {
                     $buf = $gb.GetBytes($pHtml)
                 }
                 $ctx.Response.ContentType = "text/html; charset=gb2312"
-                $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                if ($buf.Length -gt 0) {
+                    $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+                }
                 $ctx.Response.Close()
             }
         } catch {
@@ -115,7 +127,7 @@ function Stop-MockHttpServer {
 }
 
 try {
-    Write-Host "=== USTC WLT AutoLogin 离线测试套件 ===" -ForegroundColor Cyan
+    Write-Host "=== USTC WLT AutoLogin 严格离线测试套件 ===" -ForegroundColor Cyan
     Write-Host "目标脚本: $TargetScript" -ForegroundColor Gray
     Write-Host "隔离临时目录: $TempRoot" -ForegroundColor Gray
     Write-Host ""
@@ -131,7 +143,7 @@ try {
     [System.Management.Automation.Language.Parser]::ParseFile($TargetScript, [ref]$tokens, [ref]$parseErrors) | Out-Null
     Assert-Test ($parseErrors.Count -eq 0) "S1.2 PowerShell 5.1 语法解析 0 错误" "Errors=$($parseErrors.Count)"
 
-    # Load functions into isolated test scope (never executing main entry, never touching real files)
+    # Load production functions into isolated scope (never executing main entry)
     $srcText = [System.IO.File]::ReadAllText($TargetScript, [System.Text.Encoding]::UTF8)
     $startIdx = $srcText.IndexOf('$ScriptVersion =')
     $mainIdx = $srcText.IndexOf('# ==================== 主入口 ====================')
@@ -142,12 +154,37 @@ try {
     $LogPath = Join-Path $TempRoot "isolated_test.log"
     $PidFilePath = Join-Path $TempRoot ".wlt_daemon.pid"
     Invoke-Expression $funcBody
-    # Re-bind isolated paths after ScriptDir initialization inside loaded block
+
+    # Re-bind isolated paths so nothing ever touches real workspace files
     $ScriptDir = $TempRoot
     $ConfigPath = Join-Path $TempRoot "isolated_config.json"
     $LogPath = Join-Path $TempRoot "isolated_test.log"
     $PidFilePath = Join-Path $TempRoot ".wlt_daemon.pid"
     $CanonicalScriptPath = [System.IO.Path]::GetFullPath($TargetScript)
+
+    # STRICT OFFLINE GUARD: intercept ALL DNS lookups so no external DNS/TCP can ever occur
+    function Resolve-IPv4WithTimeout {
+        param(
+            [string]$HostName,
+            [int]$TimeoutMs = 2500
+        )
+        $parsedIp = $null
+        if ([System.Net.IPAddress]::TryParse($HostName, [ref]$parsedIp)) {
+            if ($parsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                return @($parsedIp.IPAddressToString)
+            }
+            return @()
+        }
+        $key = $HostName.ToLowerInvariant()
+        if ($script:MockDnsTable.ContainsKey($key)) {
+            return @($script:MockDnsTable[$key] | Where-Object { $null -ne $_ })
+        }
+        if ($key -eq "localhost") {
+            return @("127.0.0.1")
+        }
+        $script:ExternalDnsViolations++
+        throw "OFFLINE_TEST_VIOLATION: Attempted real DNS lookup for '$HostName'"
+    }
 
     # ------------------------------------------------------------------
     # Suite 2: Consecutive Save-Config on Existing File (>= 3 times)
@@ -162,20 +199,27 @@ try {
             $c.username = "dummy_user_$interval"
             $c.check_interval_seconds = $interval
             Save-Config -Config $c -Path $cfgSavePath
+            $roundtrip = Load-Config -Path $cfgSavePath
+            if ($roundtrip.check_interval_seconds -ne $interval) {
+                $saveErrors += "Roundtrip mismatch at $interval"
+            }
         } catch {
             $saveErrors += $_.Exception.Message
         }
     }
-    Assert-Test ($saveErrors.Count -eq 0) "S2.1 已有配置文件连续保存 3 次均成功（含 File.Replace [NullString]::Value 与 DACL 权限）" ($saveErrors -join "; ")
+    Assert-Test ($saveErrors.Count -eq 0) "S2.1 已有配置文件连续保存 3 次并回读均成功（File.Replace [NullString]::Value + DACL）" ($saveErrors -join "; ")
 
     $savedBytes = [System.IO.File]::ReadAllBytes($cfgSavePath)
     $noUtf8Bom = -not ($savedBytes.Length -ge 3 -and $savedBytes[0] -eq 0xEF -and $savedBytes[1] -eq 0xBB -and $savedBytes[2] -eq 0xBF)
     $parsedSaved = Get-Content -Path $cfgSavePath -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert-Test ($noUtf8Bom -and $parsedSaved.check_interval_seconds -eq 25 -and $parsedSaved.username -eq "dummy_user_25") "S2.2 连续 3 次保存后编码（UTF-8 无 BOM）与最终内容准确"
+    $hasInternalKey = $null -ne $parsedSaved.PSObject.Properties["_pin_status"]
+    Assert-Test ($noUtf8Bom -and (-not $hasInternalKey) -and $parsedSaved.check_interval_seconds -eq 25 -and $parsedSaved.username -eq "dummy_user_25") "S2.2 连续 3 次保存后为 UTF-8 无 BOM、无内部字段泄漏且内容准确"
 
     $aclRules = (Get-Acl $cfgSavePath).Access
     $nonPrivRules = @($aclRules | Where-Object { $_.IdentityReference.Value -match '(?i)\\Users$|Everyone|CodexSandboxUsers|Authenticated Users' })
-    Assert-Test ($nonPrivRules.Count -eq 0) "S2.3 保存后的配置文件 NTFS ACL 已移除非特权/其他用户权限" "NonPrivCount=$($nonPrivRules.Count)"
+    $ownerUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $hasOwnerRule = @($aclRules | Where-Object { $_.IdentityReference.Value -eq $ownerUser }).Count -gt 0
+    Assert-Test (($nonPrivRules.Count -eq 0) -and $hasOwnerRule) "S2.3 保存后 NTFS ACL 保留当前所有者且移除非特权/其他用户权限" "NonPriv=$($nonPrivRules.Count) HasOwner=$hasOwnerRule"
 
     $leftoverTmps = @(Get-ChildItem -Path $cfgSaveDir -Filter "*.tmp")
     Assert-Test ($leftoverTmps.Count -eq 0) "S2.4 连续保存后目录内无残留 .tmp 临时文件" "TmpCount=$($leftoverTmps.Count)"
@@ -206,7 +250,7 @@ try {
     Assert-Test ($threwOnLocked -and ($afterLockContent -eq $beforeLockContent) -and ($leftoverAfterFail.Count -eq 0)) "S3.2 原子写入失败时原配置文件完好无损且自动清理 .tmp 临时文件"
 
     # ------------------------------------------------------------------
-    # Suite 4: Security Parameter Type Anomalies (Fail-Closed)
+    # Suite 4: Security Parameter Type Anomalies & Optional Allowlist Fail-Closed
     # ------------------------------------------------------------------
     $badAnchorCases = @(
         '{"require_campus_anchor": null}',
@@ -270,33 +314,82 @@ try {
              (@($normSec.check_endpoints).Count -ge 1)
     Assert-Test $secOk "S4.3 非法 CIDR(0.0.0.0/0)、非法 IP 白名单与越界参数全部 Fail-Closed 回退/钳制"
 
-    $pinResDefault = Test-OptionalLocalNetworkPins -Config $normSec
-    Assert-Test ($pinResDefault.Passed -and (@($normSec.allowed_gateway_ips).Count -eq 0) -and (@($normSec.allowed_wifi_ssids).Count -eq 0)) "S4.4 默认空的 allowed_gateway_ips / allowed_wifi_ssids 不因 PowerShell `@(`$null) 陷阱误拦截"
+    # S4.4: Optional gateway/SSID allowlist 5-case matrix (missing, [], wrong type, all-invalid, partial-invalid)
+    $mockGw = { @("192.0.2.10") }
+    $mockSsid = { "CampusWiFi" }
 
-    # ------------------------------------------------------------------
-    # Suite 5: 0, 1, 2 Daemon Processes & Exact Canonical Path Isolation
-    # ------------------------------------------------------------------
-    function Test-MockGetProcs {
-        param([int]$Limit)
-        $list = if ($Limit -eq 0) {
-            @(Get-CimInstance Win32_Process -Filter "Name='nonexistent_wlt_proc_999.exe'")
-        } else {
-            @(Get-CimInstance Win32_Process | Select-Object -First $Limit)
-        }
-        return $list
+    function Invoke-PinCase {
+        param([string]$JsonText, [scriptblock]$GwFn = $mockGw, [scriptblock]$SsidFn = $mockSsid)
+        $p = Join-Path $TempRoot ("pin_" + [guid]::NewGuid().ToString("N") + ".json")
+        [System.IO.File]::WriteAllText($p, $JsonText, (New-Object System.Text.UTF8Encoding($false)))
+        $c = Load-Config -Path $p
+        return (Test-OptionalLocalNetworkPins -Config $c -GetGatewaysFn $GwFn -GetSsidFn $SsidFn)
     }
-    $p0 = @(Test-MockGetProcs -Limit 0)
-    $p1 = @(Test-MockGetProcs -Limit 1)
-    $p2 = @(Test-MockGetProcs -Limit 2)
-    Assert-Test (($p0.Count -eq 0) -and ($p1.Count -eq 1) -and ($p2.Count -eq 2)) "S5.1 0/1/2 个真实 CimInstance 进程扁平数组计数严格为 0/1/2" "Got $($p0.Count),$($p1.Count),$($p2.Count)"
 
-    $cmdOtherDir = '"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "D:\OtherFolder\wlt_auto_login.ps1"'
-    $cmdStatus   = "`"powershell.exe`" -NoProfile -File `"$CanonicalScriptPath`" -Status"
-    $cmdValid    = "`"powershell.exe`" -NoProfile -WindowStyle Hidden -File `"$CanonicalScriptPath`""
-    Assert-Test ((-not (Test-CommandLineMatchesThisDaemon -CommandLine $cmdOtherDir)) -and (-not (Test-CommandLineMatchesThisDaemon -CommandLine $cmdStatus)) -and (Test-CommandLineMatchesThisDaemon -CommandLine $cmdValid)) "S5.2 进程识别拒绝异目录同名脚本与非守护开关，仅匹配当前规范路径实例"
+    $pinMissing  = Invoke-PinCase '{}'
+    $pinEmpty    = Invoke-PinCase '{"allowed_gateway_ips": [], "allowed_wifi_ssids": []}'
+    Assert-Test ($pinMissing.Passed -and $pinEmpty.Passed) "S4.4a 字段缺失与显式空数组 [] 均正确视为未启用白名单（Passed=True）"
+
+    $failClosedCases = @(
+        '{"allowed_gateway_ips": null}',
+        '{"allowed_gateway_ips": "192.0.2.10"}',
+        '{"allowed_gateway_ips": 123}',
+        '{"allowed_gateway_ips": {}}',
+        '{"allowed_gateway_ips": ["999.999.1.1"]}',
+        '{"allowed_gateway_ips": [""]}',
+        '{"allowed_wifi_ssids": null}',
+        '{"allowed_wifi_ssids": "CampusWiFi"}',
+        '{"allowed_wifi_ssids": 123}',
+        '{"allowed_wifi_ssids": [""]}',
+        '{"allowed_wifi_ssids": [123]}'
+    )
+    $allPinsClosed = $true
+    $pinFailDetail = ""
+    foreach ($fc in $failClosedCases) {
+        $r = Invoke-PinCase $fc
+        if ($r.Passed) {
+            $allPinsClosed = $false
+            $pinFailDetail = "Fail-Open on $fc"
+            break
+        }
+    }
+    Assert-Test $allPinsClosed "S4.4b 网关/SSID 白名单类型错误或全部条目无效时严格 Fail-Closed（Passed=False）" $pinFailDetail
+
+    $pinPartialMatch    = Invoke-PinCase '{"allowed_gateway_ips": ["192.0.2.10", "bad-ip"]}' -GwFn { @("192.0.2.10") }
+    $pinPartialMismatch = Invoke-PinCase '{"allowed_gateway_ips": ["192.0.2.10", "bad-ip"]}' -GwFn { @("192.0.2.99") }
+    Assert-Test ($pinPartialMatch.Passed -and (-not $pinPartialMismatch.Passed)) "S4.4c 部分条目无效时告警忽略非法项并仍对有效项强制校验"
 
     # ------------------------------------------------------------------
-    # Suite 6: Unrelated HTML, Non-USTC IP, Redirect, Target IP Pinning
+    # Suite 5: Direct Production Get-DaemonProcesses Coverage (0, 1, 2 + Noise)
+    # ------------------------------------------------------------------
+    $fakeTarget = "C:\MockApp\wlt_auto_login.ps1"
+    $noiseProcs = @(
+        [pscustomobject]@{ ProcessId = 99999; CommandLine = "powershell.exe -File `"$fakeTarget`"" },
+        [pscustomobject]@{ ProcessId = 20001; CommandLine = 'powershell.exe -NoProfile -File "D:\OtherFolder\wlt_auto_login.ps1"' },
+        [pscustomobject]@{ ProcessId = 20002; CommandLine = "powershell.exe -File `"$fakeTarget`" -Status" },
+        [pscustomobject]@{ ProcessId = 20003; CommandLine = "powershell.exe -File `"$fakeTarget`" -Configure" },
+        [pscustomobject]@{ ProcessId = 20004; CommandLine = "powershell.exe -File `"$fakeTarget`" -Once" },
+        [pscustomobject]@{ ProcessId = 20005; CommandLine = "powershell.exe -File `"$fakeTarget`" -CheckOnly" },
+        [pscustomobject]@{ ProcessId = 20006; CommandLine = "powershell.exe -File `"$fakeTarget`" -InstallAutostart" },
+        [pscustomobject]@{ ProcessId = 20007; CommandLine = "powershell.exe -File `"$fakeTarget`" -UninstallAutostart" },
+        [pscustomobject]@{ ProcessId = 20008; CommandLine = "" },
+        [pscustomobject]@{ ProcessId = 20009; CommandLine = $null },
+        [pscustomobject]@{ ProcessId = 20010; CommandLine = "powershell.exe -Command `"Write-Host hi`"" }
+    )
+    $match1 = [pscustomobject]@{ ProcessId = 30001; CommandLine = "`"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -WindowStyle Hidden -File `"$fakeTarget`"" }
+    $match2 = [pscustomobject]@{ ProcessId = 30002; CommandLine = "powershell.exe -File `"$fakeTarget`" -Foreground" }
+
+    $res0 = @(Get-DaemonProcesses -QueryProcessesFn { $noiseProcs } -TargetScriptPath $fakeTarget -CurrentProcessId 99999)
+    $res1 = @(Get-DaemonProcesses -QueryProcessesFn { $noiseProcs + @($match1) } -TargetScriptPath $fakeTarget -CurrentProcessId 99999)
+    $res2 = @(Get-DaemonProcesses -QueryProcessesFn { $noiseProcs + @($match1, $match2) } -TargetScriptPath $fakeTarget -CurrentProcessId 99999)
+
+    $s5Ok = ($res0.Count -eq 0) -and
+            ($res1.Count -eq 1) -and ($res1[0].ProcessId -eq 30001) -and
+            ($res2.Count -eq 2) -and ($res2[0].ProcessId -eq 30001) -and ($res2[1].ProcessId -eq 30002)
+    Assert-Test $s5Ok "S5 直接调用生产函数 Get-DaemonProcesses：0/1/2 匹配进程计数准确且过滤异目录/非守护/无效命令行/自身 PID" "Counts=$($res0.Count),$($res1.Count),$($res2.Count)"
+
+    # ------------------------------------------------------------------
+    # Suite 6: Unrelated HTML, Non-USTC IP, Redirect, Target IP Pinning, DNS Hijack
     # ------------------------------------------------------------------
     $validWltHtml = @'
 <HTML><HEAD><TITLE>网络通</TITLE></HEAD><BODY>
@@ -318,10 +411,10 @@ try {
         $cfgHotel.allowed_wlt_ips = @("127.0.0.1"); $cfgHotel.require_campus_anchor = $false
         $resHotel = Invoke-WltLogin -Config $cfgHotel
     } finally {
-        $reqsHotel = @(Stop-MockHttpServer -Srv $srvHotel | Where-Object { $null -ne $_ })
+        $reqsHotel = @(Stop-MockHttpServer -Srv $srvHotel)
     }
     $postsHotel = @($reqsHotel | Where-Object { $_.Method -eq "POST" })
-    Assert-Test (($resHotel.Outcome -eq "CampusBlocked") -and (-not $resHotel.Success) -and ($postsHotel.Count -eq 0)) "S6.1 无关 HTML 登录页（酒店 Wi-Fi）拒绝提交凭据（POST=0）" "Outcome=$($resHotel.Outcome) Posts=$($postsHotel.Count) Reqs=$($reqsHotel.Count)"
+    Assert-Test (($resHotel.Outcome -eq "CampusBlocked") -and (-not $resHotel.Success) -and ($postsHotel.Count -eq 0)) "S6.1 无关 HTML 登录页（酒店 Wi-Fi）拒绝提交凭据（POST=0）"
 
     $portFakeIp = Get-FreeTcpPort
     $srvFakeIp = Start-MockHttpServer -Port $portFakeIp -GetHtml ($validWltHtml.Replace("202.38.64.100", "192.168.1.50")) -PostHtml "stolen"
@@ -332,13 +425,13 @@ try {
         $cfgFakeIp.allowed_wlt_ips = @("127.0.0.1"); $cfgFakeIp.require_campus_anchor = $false
         $resFakeIp = Invoke-WltLogin -Config $cfgFakeIp
     } finally {
-        $reqsFakeIp = @(Stop-MockHttpServer -Srv $srvFakeIp | Where-Object { $null -ne $_ })
+        $reqsFakeIp = @(Stop-MockHttpServer -Srv $srvFakeIp)
     }
     $postsFakeIp = @($reqsFakeIp | Where-Object { $_.Method -eq "POST" })
-    Assert-Test (($resFakeIp.Outcome -eq "CampusBlocked") -and ($postsFakeIp.Count -eq 0)) "S6.2 伪造页面返回非校内 IP(192.168.1.50) 时拒绝提交凭据（POST=0）" "Outcome=$($resFakeIp.Outcome) Posts=$($postsFakeIp.Count)"
+    Assert-Test (($resFakeIp.Outcome -eq "CampusBlocked") -and ($postsFakeIp.Count -eq 0)) "S6.2 伪造页面返回非校内 IP(192.168.1.50) 时拒绝提交凭据（POST=0）"
 
     $portRedir = Get-FreeTcpPort
-    $srvRedir = Start-MockHttpServer -Port $portRedir -GetHtml "redirect" -PostHtml "stolen" -GetStatus 302 -GetLocation "http://evil.example/login"
+    $srvRedir = Start-MockHttpServer -Port $portRedir -GetHtml "redirect" -PostHtml "stolen" -GetStatus 302 -GetLocation "http://evil.invalid/login"
     try {
         $cfgRedir = Get-DefaultConfig
         $cfgRedir.username = "dummy_secret_user"; $cfgRedir.password = "S3cr3t!Pass99"
@@ -346,10 +439,10 @@ try {
         $cfgRedir.allowed_wlt_ips = @("127.0.0.1"); $cfgRedir.require_campus_anchor = $false
         $resRedir = Invoke-WltLogin -Config $cfgRedir
     } finally {
-        $reqsRedir = @(Stop-MockHttpServer -Srv $srvRedir | Where-Object { $null -ne $_ })
+        $reqsRedir = @(Stop-MockHttpServer -Srv $srvRedir)
     }
     $postsRedir = @($reqsRedir | Where-Object { $_.Method -eq "POST" })
-    Assert-Test (($resRedir.Outcome -eq "CampusBlocked") -and ($postsRedir.Count -eq 0)) "S6.3 HTTP 302 重定向门户拒绝跟随并禁止提交凭据（POST=0）" "Outcome=$($resRedir.Outcome) Posts=$($postsRedir.Count)"
+    Assert-Test (($resRedir.Outcome -eq "CampusBlocked") -and ($postsRedir.Count -eq 0)) "S6.3 HTTP 302 重定向门户拒绝跟随并禁止提交凭据（POST=0）"
 
     $portPin = Get-FreeTcpPort
     $srvPin = Start-MockHttpServer -Port $portPin -GetHtml $validWltHtml -PostHtml "stolen"
@@ -360,13 +453,27 @@ try {
         $cfgPin.allowed_wlt_ips = @("202.38.64.59"); $cfgPin.require_campus_anchor = $false
         $resPin = Invoke-WltLogin -Config $cfgPin
     } finally {
-        $reqsPin = @(Stop-MockHttpServer -Srv $srvPin | Where-Object { $null -ne $_ })
+        $reqsPin = @(Stop-MockHttpServer -Srv $srvPin)
     }
-    Assert-Test (($resPin.Outcome -eq "CampusBlocked") -and ($reqsPin.Count -eq 0)) "S6.4 目标 IP 白名单拦截非白名单地址（总请求=0）" "Outcome=$($resPin.Outcome) Reqs=$($reqsPin.Count)"
+    Assert-Test (($resPin.Outcome -eq "CampusBlocked") -and ($reqsPin.Count -eq 0)) "S6.4 目标 IP 白名单拦截非白名单地址（总请求=0）"
+
+    # S6.5: Active DNS hijack blocks fallback; DNS empty/timeout allows whitelisted fallback
+    $cfgHijack = Get-DefaultConfig
+    $cfgHijack.wlt_url = "http://wlt.test.invalid/cgi-bin/ip"
+    $cfgHijack.wlt_fallback_url = "http://202.38.64.59/cgi-bin/ip"
+    $cfgHijack.allowed_wlt_hosts = @("wlt.test.invalid")
+    $cfgHijack.allowed_wlt_ips = @("202.38.64.59")
+
+    $script:MockDnsTable["wlt.test.invalid"] = @("192.168.99.1")
+    $hijackTargets = @(Get-VerifiedWltTargets -Config $cfgHijack)
+    $script:MockDnsTable["wlt.test.invalid"] = @()
+    $timeoutTargets = @(Get-VerifiedWltTargets -Config $cfgHijack)
+    Assert-Test (($hijackTargets.Count -eq 0) -and ($timeoutTargets.Count -eq 1) -and ($timeoutTargets[0].PinnedIPv4 -eq "202.38.64.59")) "S6.5 主动 DNS 劫持返回非白名单 IP 时禁用回退（targets=0），纯 DNS 无结果时允许白名单回退"
 
     # ------------------------------------------------------------------
-    # Suite 7: TLS Anchor Failure (Unreachable & Invalid TLS)
+    # Suite 7: Strictly Offline TLS Anchor Failure Tests (Zero External DNS/TCP)
     # ------------------------------------------------------------------
+    $script:MockDnsTable["anchor.test.invalid"] = @()
     $portClosedTls = Get-FreeTcpPort
     $portWltBlocked = Get-FreeTcpPort
     $srvBlocked = Start-MockHttpServer -Port $portWltBlocked -GetHtml $validWltHtml -PostHtml "stolen"
@@ -377,15 +484,14 @@ try {
         $cfgTlsFail.allowed_wlt_ips = @("127.0.0.1")
         $cfgTlsFail.allowed_client_cidrs = @("127.0.0.0/8", "202.38.64.0/19")
         $cfgTlsFail.require_campus_anchor = $true
-        $cfgTlsFail.campus_tls_anchors = @([ordered]@{ host = "zczx.ustc.edu.cn"; fallback_ip = "127.0.0.1"; port = $portClosedTls })
+        $cfgTlsFail.campus_tls_anchors = @([ordered]@{ host = "anchor.test.invalid"; fallback_ip = "127.0.0.1"; port = $portClosedTls })
         $cfgTlsFail.http_timeout_ms = 1000
         $resTlsFail = Invoke-WltLogin -Config $cfgTlsFail
     } finally {
         $reqsBlocked = @(Stop-MockHttpServer -Srv $srvBlocked)
     }
-    Assert-Test (($resTlsFail.Outcome -eq "CampusBlocked") -and ($reqsBlocked.Count -eq 0)) "S7.1 HTTPS 锚点不可达时阻断全部登录请求（总请求=0）"
+    Assert-Test (($resTlsFail.Outcome -eq "CampusBlocked") -and ($reqsBlocked.Count -eq 0)) "S7.1 离线锚点不可达时阻断全部登录请求（总请求=0，无外部 DNS）"
 
-    # Non-TLS responder on anchor port must fail strict TLS handshake
     $portBadTls = Get-FreeTcpPort
     $badTlsListener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $portBadTls)
     $badTlsListener.Start()
@@ -401,17 +507,29 @@ try {
     }).AddArgument($badTlsListener)
     $badTlsH = $badTlsPs.BeginInvoke()
     try {
-        $tlsRes = Test-StrictTlsAnchor -AnchorHost "zczx.ustc.edu.cn" -FallbackIp "127.0.0.1" -Port $portBadTls -AllowedCidrs @("127.0.0.0/8") -TimeoutMs 1200
+        $tlsRes = Test-StrictTlsAnchor -AnchorHost "anchor.test.invalid" -FallbackIp "127.0.0.1" -Port $portBadTls -AllowedCidrs @("127.0.0.0/8") -TimeoutMs 1200 -ResolveFn { param($h, $t) @("127.0.0.1") }
     } finally {
         try { $badTlsListener.Stop() } catch {}
         try { $badTlsPs.EndInvoke($badTlsH) | Out-Null } catch {}
         $badTlsPs.Dispose()
     }
-    Assert-Test (-not $tlsRes.Passed) "S7.2 伪造非 TLS/无效证书锚点响应被严格校验拒绝"
+    Assert-Test (-not $tlsRes.Passed) "S7.2 伪造非 TLS/无效证书锚点响应被严格校验拒绝（完全离线）"
 
     # ------------------------------------------------------------------
-    # Suite 8: AcceptedPending (Server says success, Internet still offline)
+    # Suite 8: AcceptedPending & Non-Public Probe Rejection
     # ------------------------------------------------------------------
+    $portLoop204 = Get-FreeTcpPort
+    $srvLoop204 = Start-MockHttpServer -Port $portLoop204 -GetHtml "" -PostHtml "" -GetStatus 204
+    try {
+        $script:MockDnsTable["probe.test.invalid"] = @("127.0.0.1")
+        $cfgLoopProbe = Get-DefaultConfig
+        $cfgLoopProbe.check_endpoints = @([ordered]@{ url = "http://probe.test.invalid:$portLoop204/generate_204"; expected_status = 204 })
+        $loopOnline = Test-InternetConnected -Config $cfgLoopProbe
+    } finally {
+        Stop-MockHttpServer -Srv $srvLoop204 | Out-Null
+    }
+    Assert-Test (-not $loopOnline) "S8.0 连通性探测拒绝解析到非公网 IP(127.0.0.1) 的伪造 204 响应"
+
     $portPending = Get-FreeTcpPort
     $portDeadCheck = Get-FreeTcpPort
     $okRespHtml = "<html><body>用户dummy_secret_user拥有的权限 <td>信息：网络设置成功<p></td></body></html>"
@@ -431,9 +549,8 @@ try {
     $postsPend = @($reqsPend | Where-Object { $_.Method -eq "POST" })
     Assert-Test (($resPend.Outcome -eq "AcceptedPending") -and (-not $resPend.Success) -and $resPend.PendingPropagation -and ($postsPend.Count -eq 1)) "S8.1 服务端返回成功但外网未通时返回 AcceptedPending 且 Success=False"
 
-    # Daemon step test: AcceptedPending -> timeout does NOT zero ConsecutiveFailures & does NOT double-POST
     $script:loginCalls8 = 0
-    $st8a = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 1; AuthCooldownUntilUtc = [datetime]::MinValue }
+    $st8a = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 1; AuthCooldownUntilUtc = [datetime]::MinValue; AuthCooldownCredHash = "" }
     $step8a = Invoke-DaemonStep -Config $cfgPend -State $st8a `
         -CheckOnlineFn { param($c) $false } `
         -LoginFn { param($c) $script:loginCalls8++; [pscustomobject]@{ Outcome = "AcceptedPending"; Success = $false; AuthError = $false; PendingPropagation = $true; CampusBlocked = $false; Message = "pending" } } `
@@ -441,7 +558,7 @@ try {
     Assert-Test (($step8a.Action -eq "PendingTimeout") -and ($st8a.ConsecutiveFailures -eq 2) -and ($script:loginCalls8 -eq 1) -and ($step8a.SleepSeconds -ge $cfgPend.retry_interval_seconds)) "S8.2 等待生效超时后不误清零失败计数、不重复提交凭据且进入退避"
 
     $script:loginCalls8b = 0
-    $st8b = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 2; AuthCooldownUntilUtc = [datetime]::MinValue }
+    $st8b = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 2; AuthCooldownUntilUtc = [datetime]::MinValue; AuthCooldownCredHash = "" }
     $step8b = Invoke-DaemonStep -Config $cfgPend -State $st8b `
         -CheckOnlineFn { param($c) $false } `
         -LoginFn { param($c) $script:loginCalls8b++; [pscustomobject]@{ Outcome = "AcceptedPending"; Success = $false; AuthError = $false; PendingPropagation = $true; CampusBlocked = $false; Message = "pending" } } `
@@ -455,25 +572,19 @@ try {
     $fakePidFile = Join-Path $TempRoot "fake_daemon.pid"
     [System.IO.File]::WriteAllText($fakeDiskScript, "# version 1", (New-Object System.Text.UTF8Encoding($false)))
     $shaV1 = Get-FileSha256Hex -FilePath $fakeDiskScript -Length 12
-    $nowDt = Get-Date
-    $mockProc = [pscustomobject]@{ ProcessId = 45678; CreationDate = $nowDt }
+    $curProcStart = (Get-Process -Id $PID).StartTime
+    $mockProc = [pscustomobject]@{ ProcessId = $PID; CreationDate = $curProcStart }
 
-    # 9.1 Matching PID + hash -> UpToDate
-    $metaGood = [ordered]@{
-        pid = 45678; version = $ScriptVersion; script_sha256 = $shaV1; script_path = $fakeDiskScript
-        started_at_utc = $nowDt.ToUniversalTime().ToString("o")
-        process_start_time_utc = $nowDt.ToUniversalTime().ToString("o")
-    }
-    [System.IO.File]::WriteAllText($fakePidFile, ($metaGood | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    # Call REAL production Write-DaemonPidFile (twice to verify overwrite works too!)
+    Write-DaemonPidFile -Path $fakePidFile -ProcessId $PID -Version $ScriptVersion -ScriptSha256 $shaV1 -ScriptPathValue $fakeDiskScript
+    Write-DaemonPidFile -Path $fakePidFile -ProcessId $PID -Version $ScriptVersion -ScriptSha256 $shaV1 -ScriptPathValue $fakeDiskScript
     $rtGood = Get-DaemonRuntimeStatus -RunningProcs @($mockProc) -DiskScriptPath $fakeDiskScript -PidMetaPath $fakePidFile
-    Assert-Test ($rtGood.IsRunning -and $rtGood.IsUpToDate -and ($rtGood.RunningSha256 -eq $shaV1)) "S9.1 运行进程哈希与磁盘脚本一致时判定 IsUpToDate=True"
+    Assert-Test ($rtGood.IsRunning -and $rtGood.IsUpToDate -and ($rtGood.RunningSha256 -eq $shaV1)) "S9.1 Write-DaemonPidFile 与 Get-DaemonRuntimeStatus 联合校验一致时 IsUpToDate=True"
 
-    # 9.2 Disk script updated -> SHA mismatch detected
     [System.IO.File]::WriteAllText($fakeDiskScript, "# version 2 modified", (New-Object System.Text.UTF8Encoding($false)))
     $rtStale = Get-DaemonRuntimeStatus -RunningProcs @($mockProc) -DiskScriptPath $fakeDiskScript -PidMetaPath $fakePidFile
     Assert-Test ($rtStale.IsRunning -and (-not $rtStale.IsUpToDate) -and ($rtStale.RunningSha256 -ne $rtStale.DiskSha256)) "S9.2 磁盘脚本更新后精准识别旧进程哈希不一致（IsUpToDate=False）"
 
-    # 9.3 Missing PID metadata (legacy process) -> detected as outdated
     Remove-Item $fakePidFile -Force
     $rtLegacy = Get-DaemonRuntimeStatus -RunningProcs @($mockProc) -DiskScriptPath $fakeDiskScript -PidMetaPath $fakePidFile
     Assert-Test ($rtLegacy.IsRunning -and (-not $rtLegacy.IsUpToDate) -and ($rtLegacy.RunningVersion -like "*旧版*")) "S9.3 缺少版本元数据的旧版进程被准确标记为未更新"
@@ -488,34 +599,71 @@ try {
     Assert-Test (($sanitized -notlike "*dummy_secret_user*") -and ($sanitized -notlike "*S3cr3t!Pass99*") -and ($sanitized -notlike "*DEADBEEF8888*") -and ($rawBodyFiltered -notlike "*internal_secret_body*") -and ($logText -notlike "*dummy_secret_user*") -and ($logText -notlike "*S3cr3t!Pass99*") -and ($logText -notlike "*202.38.64.100*")) "S10 日志脱敏彻底抹除用户名、密码、会话 token、原始 HTML 正文与完整客户端 IP"
 
     # ------------------------------------------------------------------
-    # Suite 11: Auth Error Cooldown Persists Across Network Jitter
+    # Suite 11: Auth Error Cooldown State Machine (Jitter, Brief Online, Config vs Cred Change)
     # ------------------------------------------------------------------
     $cfgAuth = Get-DefaultConfig
+    $cfgAuth.username = "dummy_user"; $cfgAuth.password = "wrong_pass"
     $cfgAuth.auth_error_cooldown_seconds = 300
-    $stAuth = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 0; AuthCooldownUntilUtc = [datetime]::MinValue }
+    $stAuth = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 0; AuthCooldownUntilUtc = [datetime]::MinValue; AuthCooldownCredHash = "" }
     $script:authLoginCalls = 0
     $t0 = [datetime]::SpecifyKind([datetime]"2026-12-28T12:00:00", [System.DateTimeKind]::Utc)
 
-    # First attempt -> AuthError sets 300s cooldown
-    $rAuth1 = Invoke-DaemonStep -Config $cfgAuth -State $stAuth `
+    # T=0: Offline -> AuthError enters 300s cooldown
+    $rAuth0 = Invoke-DaemonStep -Config $cfgAuth -State $stAuth `
         -CheckOnlineFn { param($c) $false } `
         -LoginFn { param($c) $script:authLoginCalls++; [pscustomobject]@{ Outcome = "AuthError"; Success = $false; AuthError = $true; PendingPropagation = $false; CampusBlocked = $false; Message = "密码错误" } } `
         -NowUtc $t0
 
-    # Network change triggers immediate wake 30s later -> MUST skip credential submission!
-    $rAuth2 = Invoke-DaemonStep -Config $cfgAuth -State $stAuth `
+    # T=20: Offline jitter -> MUST skip
+    $rAuth20 = Invoke-DaemonStep -Config $cfgAuth -State $stAuth `
         -CheckOnlineFn { param($c) $false } `
         -LoginFn { param($c) $script:authLoginCalls++; [pscustomobject]@{ Outcome = "AuthError"; Success = $false; AuthError = $true; PendingPropagation = $false; CampusBlocked = $false; Message = "密码错误" } } `
+        -NowUtc ($t0.AddSeconds(20))
+    Assert-Test (($rAuth0.Action -eq "AuthError") -and ($rAuth20.Action -eq "AuthCooldownSkip") -and ($script:authLoginCalls -eq 1) -and ($rAuth20.SleepSeconds -eq 280)) "S11.1 离线抖动期间保持认证冷却（调用次数=1，剩余 280s）"
+
+    # T=30: Brief Online -> MUST NOT clear AuthCooldown! Then T=60: Offline again -> MUST STILL skip!
+    $rAuth30 = Invoke-DaemonStep -Config $cfgAuth -State $stAuth `
+        -CheckOnlineFn { param($c) $true } `
+        -LoginFn { param($c) $script:authLoginCalls++ } `
         -NowUtc ($t0.AddSeconds(30))
+    $rAuth60 = Invoke-DaemonStep -Config $cfgAuth -State $stAuth `
+        -CheckOnlineFn { param($c) $false } `
+        -LoginFn { param($c) $script:authLoginCalls++; [pscustomobject]@{ Outcome = "AuthError"; Success = $false; AuthError = $true; PendingPropagation = $false; CampusBlocked = $false; Message = "密码错误" } } `
+        -NowUtc ($t0.AddSeconds(60))
+    Assert-Test (($rAuth30.Action -eq "Online") -and ($rAuth60.Action -eq "AuthCooldownSkip") -and ($script:authLoginCalls -eq 1) -and ($rAuth60.SleepSeconds -eq 240)) "S11.2 短暂联网恢复后再次断网仍维持认证冷却（调用次数=1，剩余 240s）"
 
-    Assert-Test (($rAuth1.Action -eq "AuthError") -and ($rAuth2.Action -eq "AuthCooldownSkip") -and ($script:authLoginCalls -eq 1) -and ($rAuth2.SleepSeconds -eq 270)) "S11.1 认证错误冷却期间发生网络变化不会提前重发凭据（登录调用保持 1 次，剩余 270s）"
+    # T=90: Ordinary config change (interval changed, credentials unchanged) -> MUST NOT clear cooldown!
+    $cfgOrdChange = Get-DefaultConfig
+    $cfgOrdChange.username = "dummy_user"; $cfgOrdChange.password = "wrong_pass"
+    $cfgOrdChange.check_interval_seconds = 30
+    $syncOrd = Sync-DaemonConfigChange -State $stAuth -NewConfig $cfgOrdChange
+    $rAuth90 = Invoke-DaemonStep -Config $cfgOrdChange -State $stAuth `
+        -CheckOnlineFn { param($c) $false } `
+        -LoginFn { param($c) $script:authLoginCalls++ } `
+        -NowUtc ($t0.AddSeconds(90))
+    Assert-Test ((-not $syncOrd.CooldownCleared) -and ($rAuth90.Action -eq "AuthCooldownSkip") -and ($script:authLoginCalls -eq 1)) "S11.3 普通配置变更（非凭据）不提前解除认证冷却"
 
-    # After cooldown expires (T0 + 301s) -> allowed to try again
-    $rAuth3 = Invoke-DaemonStep -Config $cfgAuth -State $stAuth `
+    # T=120: Credential change -> DOES clear cooldown immediately!
+    $cfgCredChange = Get-DefaultConfig
+    $cfgCredChange.username = "dummy_user"; $cfgCredChange.password = "fixed_new_pass"
+    $syncCred = Sync-DaemonConfigChange -State $stAuth -NewConfig $cfgCredChange
+    $rAuth120 = Invoke-DaemonStep -Config $cfgCredChange -State $stAuth `
         -CheckOnlineFn { param($c) $false } `
         -LoginFn { param($c) $script:authLoginCalls++; [pscustomobject]@{ Outcome = "ConfirmedOnline"; Success = $true; AuthError = $false; PendingPropagation = $false; CampusBlocked = $false; Message = "ok" } } `
-        -NowUtc ($t0.AddSeconds(301))
-    Assert-Test (($rAuth3.Action -eq "ConfirmedOnline") -and ($script:authLoginCalls -eq 2) -and ($stAuth.AuthCooldownUntilUtc -eq [datetime]::MinValue)) "S11.2 认证冷却到期后恢复正常登录并在成功后解除冷却"
+        -NowUtc ($t0.AddSeconds(120))
+    Assert-Test ($syncCred.CooldownCleared -and ($rAuth120.Action -eq "ConfirmedOnline") -and ($script:authLoginCalls -eq 2) -and ($stAuth.AuthCooldownUntilUtc -eq [datetime]::MinValue)) "S11.4 凭据变更立即解除冷却并允许重登，自身认证成功后清零状态"
+
+    # Natural expiry test (independent state)
+    $stExp = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 0; AuthCooldownUntilUtc = [datetime]::MinValue; AuthCooldownCredHash = "" }
+    $script:expCalls = 0
+    Invoke-DaemonStep -Config $cfgAuth -State $stExp -CheckOnlineFn { param($c) $false } -LoginFn { param($c) $script:expCalls++; [pscustomobject]@{ Outcome = "AuthError"; Success = $false; AuthError = $true; PendingPropagation = $false; CampusBlocked = $false; Message = "密码错误" } } -NowUtc $t0 | Out-Null
+    $rExpAfter = Invoke-DaemonStep -Config $cfgAuth -State $stExp -CheckOnlineFn { param($c) $false } -LoginFn { param($c) $script:expCalls++; [pscustomobject]@{ Outcome = "ConfirmedOnline"; Success = $true; AuthError = $false; PendingPropagation = $false; CampusBlocked = $false; Message = "ok" } } -NowUtc ($t0.AddSeconds(301))
+    Assert-Test (($rExpAfter.Action -eq "ConfirmedOnline") -and ($script:expCalls -eq 2)) "S11.5 认证冷却期自然到期（T+301s）后恢复重试"
+
+    # ------------------------------------------------------------------
+    # Suite 12: Strictly Offline Guarantee Verification
+    # ------------------------------------------------------------------
+    Assert-Test ($script:ExternalDnsViolations -eq 0) "S12 全套测试严格离线：外部 DNS 解析尝试次数为 0" "Violations=$($script:ExternalDnsViolations)"
 
     Write-Host ""
     Write-Host "==============================================" -ForegroundColor Cyan

@@ -63,7 +63,7 @@ try {
 } catch {
 }
 
-$ScriptVersion = "2.1.0"
+$ScriptVersion = "2.2.0"
 $ScriptPathRaw = if (-not [string]::IsNullOrEmpty($MyInvocation.MyCommand.Path)) {
     $MyInvocation.MyCommand.Path
 } else {
@@ -480,8 +480,71 @@ function ConvertTo-StrictStringArray {
     return @($valid.ToArray())
 }
 
+function Parse-OptionalAllowlist {
+    <#
+    .SYNOPSIS
+        严格区分可选白名单（allowed_gateway_ips / allowed_wifi_ssids）的五种状态：
+        1. 字段缺失 -> Disabled
+        2. 显式空数组 [] -> Disabled
+        3. 类型错误（null/字符串/数字/布尔/对象） -> InvalidFailClosed
+        4. 非空数组但全部条目无效 -> InvalidFailClosed
+        5. 非空数组含有效条目（若有部分非法条目则告警忽略，仍对有效条目强制生效） -> Enforced
+    #>
+    param(
+        $Value,
+        [bool]$IsPresent,
+        [string]$Name,
+        [scriptblock]$ItemValidator,
+        [System.Collections.ArrayList]$Warnings
+    )
+    if (-not $IsPresent) {
+        return [pscustomobject]@{ Status = "Disabled"; Items = @(); Reason = "" }
+    }
+    if ($null -eq $Value -or (-not ($Value -is [System.Array]) -and -not ($Value -is [System.Collections.IList]))) {
+        $typeDesc = if ($null -eq $Value) { "null" } else { $Value.GetType().Name }
+        $reason = "安全配置项 $Name 类型错误（$typeDesc，必须为字符串数组或空数组 []），已按 Fail-Closed 禁止提交凭据"
+        [void]$Warnings.Add($reason)
+        return [pscustomobject]@{ Status = "InvalidFailClosed"; Items = @(); Reason = $reason }
+    }
+    $rawItems = @($Value)
+    if ($rawItems.Count -eq 0) {
+        return [pscustomobject]@{ Status = "Disabled"; Items = @(); Reason = "" }
+    }
+
+    $valid = New-Object System.Collections.ArrayList
+    $invalidCount = 0
+    foreach ($item in $rawItems) {
+        if (($item -is [string]) -and -not [string]::IsNullOrWhiteSpace($item)) {
+            $trimmed = $item.Trim()
+            $ok = $true
+            if ($null -ne $ItemValidator) {
+                $ok = [bool](& $ItemValidator $trimmed)
+            }
+            if ($ok) {
+                [void]$valid.Add($trimmed)
+            } else {
+                $invalidCount++
+                [void]$Warnings.Add("安全配置项 $Name 包含非法条目，已忽略")
+            }
+        } else {
+            $invalidCount++
+            [void]$Warnings.Add("安全配置项 $Name 包含非字符串或空条目，已忽略")
+        }
+    }
+
+    if ($valid.Count -eq 0) {
+        $reason = "安全配置项 $Name 已配置但全部 $invalidCount 个条目均无效，已按 Fail-Closed 禁止提交凭据"
+        [void]$Warnings.Add($reason)
+        return [pscustomobject]@{ Status = "InvalidFailClosed"; Items = @(); Reason = $reason }
+    }
+    return [pscustomobject]@{ Status = "Enforced"; Items = @($valid.ToArray()); Reason = "" }
+}
+
 function Normalize-Config {
-    param([System.Collections.IDictionary]$Config)
+    param(
+        [System.Collections.IDictionary]$Config,
+        [System.Collections.IDictionary]$PresentKeys = $null
+    )
 
     $defaults = Get-DefaultConfig
     $warnings = New-Object System.Collections.ArrayList
@@ -523,8 +586,18 @@ function Normalize-Config {
     $Config.allowed_wlt_hosts = @(ConvertTo-StrictStringArray -Value $Config.allowed_wlt_hosts -Default $defaults.allowed_wlt_hosts -Name "allowed_wlt_hosts" -ItemValidator { param($s) $s -match '^[a-zA-Z0-9\.\-]+$' } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
     $Config.allowed_wlt_ips = @(ConvertTo-StrictStringArray -Value $Config.allowed_wlt_ips -Default $defaults.allowed_wlt_ips -Name "allowed_wlt_ips" -ItemValidator { param($s) $null -ne (ConvertTo-UInt64IPv4 -IpString $s) } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
     $Config.allowed_client_cidrs = @(ConvertTo-StrictStringArray -Value $Config.allowed_client_cidrs -Default $defaults.allowed_client_cidrs -Name "allowed_client_cidrs" -ItemValidator { param($s) Test-ValidIPv4Cidr -Cidr $s -MinPrefix 8 -MaxPrefix 32 } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
-    $Config.allowed_gateway_ips = @(ConvertTo-StrictStringArray -Value $Config.allowed_gateway_ips -Default @() -Name "allowed_gateway_ips" -ItemValidator { param($s) $null -ne (ConvertTo-UInt64IPv4 -IpString $s) } -AllowEmpty $true -Warnings $warnings | Where-Object { $null -ne $_ })
-    $Config.allowed_wifi_ssids = @(ConvertTo-StrictStringArray -Value $Config.allowed_wifi_ssids -Default @() -Name "allowed_wifi_ssids" -ItemValidator $null -AllowEmpty $true -Warnings $warnings | Where-Object { $null -ne $_ })
+    $gwPresent = if ($null -ne $PresentKeys) { [bool]$PresentKeys["allowed_gateway_ips"] } else { $Config.Contains("allowed_gateway_ips") -and (@($Config.allowed_gateway_ips).Count -gt 0 -or -not ($Config.allowed_gateway_ips -is [System.Array])) }
+    $ssidPresent = if ($null -ne $PresentKeys) { [bool]$PresentKeys["allowed_wifi_ssids"] } else { $Config.Contains("allowed_wifi_ssids") -and (@($Config.allowed_wifi_ssids).Count -gt 0 -or -not ($Config.allowed_wifi_ssids -is [System.Array])) }
+
+    $gwParsed = Parse-OptionalAllowlist -Value $Config.allowed_gateway_ips -IsPresent $gwPresent -Name "allowed_gateway_ips" -ItemValidator { param($s) $null -ne (ConvertTo-UInt64IPv4 -IpString $s) } -Warnings $warnings
+    $ssidParsed = Parse-OptionalAllowlist -Value $Config.allowed_wifi_ssids -IsPresent $ssidPresent -Name "allowed_wifi_ssids" -ItemValidator $null -Warnings $warnings
+
+    $Config.allowed_gateway_ips = @($gwParsed.Items | Where-Object { $null -ne $_ })
+    $Config.allowed_wifi_ssids = @($ssidParsed.Items | Where-Object { $null -ne $_ })
+    $Config["_pin_status"] = @{
+        allowed_gateway_ips = $gwParsed
+        allowed_wifi_ssids  = $ssidParsed
+    }
 
     $validAnchors = New-Object System.Collections.ArrayList
     if (($Config.campus_tls_anchors -is [System.Array]) -or ($Config.campus_tls_anchors -is [System.Collections.IList])) {
@@ -591,13 +664,17 @@ function Load-Config {
         throw "配置文件 $Path 内容为空。"
     }
 
+    $presentKeys = @{}
     foreach ($key in @($cfg.Keys)) {
         if ($null -ne $raw.PSObject.Properties[$key]) {
+            $presentKeys[$key] = $true
             $cfg[$key] = $raw.$key
+        } else {
+            $presentKeys[$key] = $false
         }
     }
 
-    $cfg = Normalize-Config -Config $cfg
+    $cfg = Normalize-Config -Config $cfg -PresentKeys $presentKeys
 
     $secrets = @([string]$cfg.username, [string]$cfg.password, [string]$cfg.password_encrypted)
     Set-LogRedactionSecrets -Secrets $secrets
@@ -650,7 +727,13 @@ function Save-Config {
         New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
     }
 
-    $json = $Config | ConvertTo-Json -Depth 6
+    $cleanToSave = [ordered]@{}
+    foreach ($k in $Config.Keys) {
+        if (-not ([string]$k).StartsWith("_")) {
+            $cleanToSave[$k] = $Config[$k]
+        }
+    }
+    $json = $cleanToSave | ConvertTo-Json -Depth 6
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $tmpPath = "$Path.$PID.$([guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
 
@@ -895,11 +978,16 @@ function Test-StrictTlsAnchor {
         [string]$FallbackIp,
         [int]$Port = 443,
         [string[]]$AllowedCidrs,
-        [int]$TimeoutMs = 2500
+        [int]$TimeoutMs = 2500,
+        [scriptblock]$ResolveFn = $null
     )
 
     $candidateIps = New-Object System.Collections.ArrayList
-    $dnsIps = @(Resolve-IPv4WithTimeout -HostName $AnchorHost -TimeoutMs $TimeoutMs)
+    $dnsIps = if ($null -ne $ResolveFn) {
+        @(& $ResolveFn $AnchorHost $TimeoutMs | Where-Object { $null -ne $_ })
+    } else {
+        @(Resolve-IPv4WithTimeout -HostName $AnchorHost -TimeoutMs $TimeoutMs)
+    }
     foreach ($ip in $dnsIps) {
         if ($AllowedCidrs.Count -eq 0 -or (Test-IPv4InCidrList -IpString $ip -CidrList $AllowedCidrs)) {
             if (-not $candidateIps.Contains($ip)) { [void]$candidateIps.Add($ip) }
@@ -979,11 +1067,27 @@ function Get-CurrentWifiSsid {
 }
 
 function Test-OptionalLocalNetworkPins {
-    param([System.Collections.IDictionary]$Config)
+    param(
+        [System.Collections.IDictionary]$Config,
+        [scriptblock]$GetGatewaysFn = $null,
+        [scriptblock]$GetSsidFn = $null
+    )
+
+    $pinStatus = Get-ObjProp -Obj $Config -Name "_pin_status" -Default $null
+    if ($null -ne $pinStatus) {
+        $gwMeta = Get-ObjProp -Obj $pinStatus -Name "allowed_gateway_ips" -Default $null
+        if ($null -ne $gwMeta -and $gwMeta.Status -eq "InvalidFailClosed") {
+            return [pscustomobject]@{ Passed = $false; Reason = $gwMeta.Reason }
+        }
+        $ssidMeta = Get-ObjProp -Obj $pinStatus -Name "allowed_wifi_ssids" -Default $null
+        if ($null -ne $ssidMeta -and $ssidMeta.Status -eq "InvalidFailClosed") {
+            return [pscustomobject]@{ Passed = $false; Reason = $ssidMeta.Reason }
+        }
+    }
 
     $allowedGws = @($Config.allowed_gateway_ips | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($allowedGws.Count -gt 0) {
-        $currentGws = @(Get-CurrentDefaultGateways)
+        $currentGws = if ($null -ne $GetGatewaysFn) { @(& $GetGatewaysFn | Where-Object { $null -ne $_ }) } else { @(Get-CurrentDefaultGateways) }
         $gwMatched = $false
         foreach ($g in $currentGws) {
             if ($allowedGws -contains $g) { $gwMatched = $true; break }
@@ -995,7 +1099,7 @@ function Test-OptionalLocalNetworkPins {
 
     $allowedSsids = @($Config.allowed_wifi_ssids | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($allowedSsids.Count -gt 0) {
-        $currentSsid = Get-CurrentWifiSsid
+        $currentSsid = if ($null -ne $GetSsidFn) { [string](& $GetSsidFn) } else { Get-CurrentWifiSsid }
         if ([string]::IsNullOrEmpty($currentSsid) -or ($allowedSsids -notcontains $currentSsid)) {
             return [pscustomobject]@{ Passed = $false; Reason = "当前 Wi-Fi SSID 不在 allowed_wifi_ssids 白名单内" }
         }
@@ -1054,6 +1158,7 @@ function Get-VerifiedWltTargets {
     $targets = New-Object System.Collections.ArrayList
     $allowedIps = @($Config.allowed_wlt_ips)
     $allowedHosts = @($Config.allowed_wlt_hosts | ForEach-Object { $_.ToLowerInvariant() })
+    $dnsHijackDetected = $false
 
     if (-not [string]::IsNullOrWhiteSpace([string]$Config.wlt_url)) {
         $u = [System.Uri]$Config.wlt_url
@@ -1064,9 +1169,9 @@ function Get-VerifiedWltTargets {
                 $hijacked = @($dnsIps | Where-Object { $allowedIps -notcontains $_ })
                 $validIps = @($dnsIps | Where-Object { $allowedIps -contains $_ })
                 if ($hijacked.Count -gt 0) {
-                    Write-Log "安全拦截：$($u.Host) DNS 解析返回非预期 IP（疑似 DNS 劫持或非校园网），已拒绝连接该解析结果。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
-                }
-                if ($validIps.Count -gt 0) {
+                    $dnsHijackDetected = $true
+                    Write-Log "安全拦截：$($u.Host) DNS 解析返回非预期 IP（疑似 DNS 劫持或非校园网），已拒绝连接且禁用回退直连。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+                } elseif ($validIps.Count -gt 0) {
                     [void]$targets.Add([pscustomobject]@{
                         Url        = $Config.wlt_url
                         PinnedIPv4 = $validIps[0]
@@ -1089,7 +1194,7 @@ function Get-VerifiedWltTargets {
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace([string]$Config.wlt_fallback_url)) {
+    if ((-not $dnsHijackDetected) -and (-not [string]::IsNullOrWhiteSpace([string]$Config.wlt_fallback_url))) {
         $fu = [System.Uri]$Config.wlt_fallback_url
         if ($allowedIps -contains $fu.Host) {
             $alreadyHas = $false
@@ -1490,8 +1595,18 @@ function Test-CommandLineMatchesThisDaemon {
 }
 
 function Get-DaemonProcesses {
-    $matches = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {
-        $_.ProcessId -ne $PID -and (Test-CommandLineMatchesThisDaemon -CommandLine $_.CommandLine -TargetScriptPath $CanonicalScriptPath)
+    param(
+        [scriptblock]$QueryProcessesFn = $null,
+        [string]$TargetScriptPath = $CanonicalScriptPath,
+        [int]$CurrentProcessId = $PID
+    )
+    $allProcs = if ($null -ne $QueryProcessesFn) {
+        @(& $QueryProcessesFn | Where-Object { $null -ne $_ })
+    } else {
+        @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'")
+    }
+    $matches = @($allProcs | Where-Object {
+        $_.ProcessId -ne $CurrentProcessId -and (Test-CommandLineMatchesThisDaemon -CommandLine $_.CommandLine -TargetScriptPath $TargetScriptPath)
     })
     return $matches
 }
@@ -1504,6 +1619,7 @@ function Write-DaemonPidFile {
         [string]$ScriptSha256 = $RunningScriptSha256,
         [string]$ScriptPathValue = $CanonicalScriptPath
     )
+    $tmpPath = "$Path.$ProcessId.$([guid]::NewGuid().ToString('N').Substring(0,6)).tmp"
     try {
         $procStartUtc = ""
         try {
@@ -1520,7 +1636,6 @@ function Write-DaemonPidFile {
             process_start_time_utc = $procStartUtc
         }
         $json = $meta | ConvertTo-Json -Depth 3
-        $tmpPath = "$Path.$ProcessId.tmp"
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($tmpPath, $json, $utf8NoBom)
         if (Test-Path $Path) {
@@ -1529,6 +1644,10 @@ function Write-DaemonPidFile {
             [System.IO.File]::Move($tmpPath, $Path)
         }
     } catch {
+    } finally {
+        if (Test-Path $tmpPath) {
+            Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -1826,10 +1945,57 @@ function Show-Status {
     }
 }
 
+function Get-CredentialFingerprint {
+    <#
+    .SYNOPSIS
+        计算当前配置中凭据与登录参数的不可逆 SHA-256 指纹，用于区分“凭据变更”与“普通配置变更”。
+    #>
+    param([System.Collections.IDictionary]$Config)
+    $raw = "$([string]$Config.username)|$([string]$Config.password)|$([string]$Config.password_encrypted)|$([string]$Config.mode)|$([string]$Config.type)|$([string]$Config.exp)"
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($raw)
+        $hash = $sha.ComputeHash($bytes)
+        return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Sync-DaemonConfigChange {
+    <#
+    .SYNOPSIS
+        热加载配置时精准区分凭据修改与普通配置修改：
+        - 仅当凭据/登录参数发生变化时解除认证冷却；
+        - 仅修改检测间隔等普通配置时，保留原有认证冷却期不变。
+    #>
+    param(
+        [hashtable]$State,
+        [System.Collections.IDictionary]$NewConfig
+    )
+    $newHash = Get-CredentialFingerprint -Config $NewConfig
+    $oldHash = [string]$State.AuthCooldownCredHash
+    $hadCooldown = -not [string]::IsNullOrEmpty($oldHash) -and ($State.AuthCooldownUntilUtc -gt [datetime]::MinValue)
+    if ($hadCooldown -and ($newHash -ne $oldHash)) {
+        $State.AuthCooldownUntilUtc = [datetime]::MinValue
+        $State.AuthCooldownCredHash = ""
+        $State.ConsecutiveFailures = 0
+        return [pscustomobject]@{ CredentialsChanged = $true; CooldownCleared = $true }
+    }
+    if (-not $hadCooldown) {
+        $State.ConsecutiveFailures = 0
+    }
+    return [pscustomobject]@{ CredentialsChanged = ($newHash -ne $oldHash); CooldownCleared = $false }
+}
+
 function Invoke-DaemonStep {
     <#
     .SYNOPSIS
-        执行单轮守护状态机决策，返回更新后的状态与下次等待秒数（便于单元测试冷却、退避与待生效状态）。
+        执行单轮守护状态机决策，认证错误冷却仅在以下 3 种条件解除：
+        1. 冷却期自然到期；
+        2. 配置文件中的凭据或登录参数发生实际变更；
+        3. 本脚本自身后续认证成功（ConfirmedOnline / PendingRecovered）。
+        短暂联网恢复（Online）、网络切换、睡眠唤醒或普通非凭据配置修改均不会提前解除认证冷却。
     #>
     param(
         [System.Collections.IDictionary]$Config,
@@ -1852,7 +2018,7 @@ function Invoke-DaemonStep {
             $State.WasOffline = $false
         }
         $State.ConsecutiveFailures = 0
-        $State.AuthCooldownUntilUtc = [datetime]::MinValue
+        # 注意：短暂联网或人工登录不代表本地保存的凭据已修复，因此不清空 AuthCooldownUntilUtc
         return [pscustomobject]@{ SleepSeconds = $Config.check_interval_seconds; Action = "Online" }
     }
 
@@ -1861,10 +2027,9 @@ function Invoke-DaemonStep {
         $State.WasOffline = $true
     }
 
-    # 认证错误冷却期间禁止因网络抖动提前重发凭据
     if (Test-AuthCooldownActive -CooldownUntilUtc $State.AuthCooldownUntilUtc -NowUtc $NowUtc) {
         $rem = Get-RemainingAuthCooldownSeconds -CooldownUntilUtc $State.AuthCooldownUntilUtc -NowUtc $NowUtc
-        Write-Log "仍处于认证错误冷却期（剩余 ${rem} 秒），本次跳过凭据提交（修改 config.json 或外网自行恢复将解除冷却）。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+        Write-Log "仍处于认证错误冷却期（剩余 ${rem} 秒），本次跳过凭据提交（仅修改账号密码或冷却到期后重试）。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
         return [pscustomobject]@{ SleepSeconds = $rem; Action = "AuthCooldownSkip" }
     }
 
@@ -1874,6 +2039,7 @@ function Invoke-DaemonStep {
         $State.WasOffline = $false
         $State.ConsecutiveFailures = 0
         $State.AuthCooldownUntilUtc = [datetime]::MinValue
+        $State.AuthCooldownCredHash = ""
         return [pscustomobject]@{ SleepSeconds = $Config.check_interval_seconds; Action = "ConfirmedOnline" }
     }
 
@@ -1885,6 +2051,7 @@ function Invoke-DaemonStep {
             $State.WasOffline = $false
             $State.ConsecutiveFailures = 0
             $State.AuthCooldownUntilUtc = [datetime]::MinValue
+            $State.AuthCooldownCredHash = ""
             return [pscustomobject]@{ SleepSeconds = $Config.check_interval_seconds; Action = "PendingRecovered" }
         }
         $State.ConsecutiveFailures++
@@ -1897,6 +2064,7 @@ function Invoke-DaemonStep {
     if ($res.Outcome -eq "AuthError" -or $res.AuthError) {
         $State.ConsecutiveFailures++
         $State.AuthCooldownUntilUtc = $NowUtc.AddSeconds($Config.auth_error_cooldown_seconds)
+        $State.AuthCooldownCredHash = Get-CredentialFingerprint -Config $Config
         Write-Log "$($res.Message) 将进入 $($Config.auth_error_cooldown_seconds) 秒认证冷却期。" -Level "ERROR" -MaxLogSizeKB $Config.max_log_size_kb
         return [pscustomobject]@{ SleepSeconds = $Config.auth_error_cooldown_seconds; Action = "AuthError" }
     }
@@ -2022,6 +2190,7 @@ try {
         FirstCheck           = $true
         ConsecutiveFailures  = 0
         AuthCooldownUntilUtc = [datetime]::MinValue
+        AuthCooldownCredHash = ""
     }
     $lastConfigWriteUtc = if (Test-Path $ConfigPath) { (Get-Item $ConfigPath).LastWriteTimeUtc } else { [datetime]::MinValue }
 
@@ -2037,9 +2206,12 @@ try {
                     if ($null -ne $reloaded) {
                         $Config = $reloaded
                         $lastConfigWriteUtc = $curWriteUtc
-                        $daemonState.ConsecutiveFailures = 0
-                        $daemonState.AuthCooldownUntilUtc = [datetime]::MinValue
-                        Write-Log "检测到配置文件更新，已热加载新配置并解除认证冷却（检测间隔: $($Config.check_interval_seconds)s）。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+                        $syncRes = Sync-DaemonConfigChange -State $daemonState -NewConfig $Config
+                        if ($syncRes.CooldownCleared) {
+                            Write-Log "检测到凭据或登录参数变更，已热加载新配置并解除认证冷却（检测间隔: $($Config.check_interval_seconds)s）。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+                        } else {
+                            Write-Log "检测到普通配置更新，已热加载新配置（检测间隔: $($Config.check_interval_seconds)s；若处于认证冷却期则继续保持）。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+                        }
                     }
                 }
             }
