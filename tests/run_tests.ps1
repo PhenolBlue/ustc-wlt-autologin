@@ -302,7 +302,7 @@ try {
 <HTML><HEAD><TITLE>网络通</TITLE></HEAD><BODY>
 <form action=/cgi-bin/ip method=post name=login>
 <input name=cmd value=login type=hidden>
-<input type=hidden name=ip value=114.214.191.234>
+<input type=hidden name=ip value=202.38.64.100>
 <INPUT name=name><INPUT name=password type=password>
 <INPUT type=submit name=set value="一键上网">
 中国科学技术大学校园网 nic@ustc.edu.cn
@@ -324,7 +324,7 @@ try {
     Assert-Test (($resHotel.Outcome -eq "CampusBlocked") -and (-not $resHotel.Success) -and ($postsHotel.Count -eq 0)) "S6.1 无关 HTML 登录页（酒店 Wi-Fi）拒绝提交凭据（POST=0）" "Outcome=$($resHotel.Outcome) Posts=$($postsHotel.Count) Reqs=$($reqsHotel.Count)"
 
     $portFakeIp = Get-FreeTcpPort
-    $srvFakeIp = Start-MockHttpServer -Port $portFakeIp -GetHtml ($validWltHtml.Replace("114.214.191.234", "192.168.1.50")) -PostHtml "stolen"
+    $srvFakeIp = Start-MockHttpServer -Port $portFakeIp -GetHtml ($validWltHtml.Replace("202.38.64.100", "192.168.1.50")) -PostHtml "stolen"
     try {
         $cfgFakeIp = Get-DefaultConfig
         $cfgFakeIp.username = "dummy_secret_user"; $cfgFakeIp.password = "S3cr3t!Pass99"
@@ -375,7 +375,7 @@ try {
         $cfgTlsFail.username = "dummy_secret_user"; $cfgTlsFail.password = "S3cr3t!Pass99"
         $cfgTlsFail.wlt_url = "http://127.0.0.1:$portWltBlocked/cgi-bin/ip"; $cfgTlsFail.wlt_fallback_url = ""
         $cfgTlsFail.allowed_wlt_ips = @("127.0.0.1")
-        $cfgTlsFail.allowed_client_cidrs = @("127.0.0.0/8", "114.214.160.0/19")
+        $cfgTlsFail.allowed_client_cidrs = @("127.0.0.0/8", "202.38.64.0/19")
         $cfgTlsFail.require_campus_anchor = $true
         $cfgTlsFail.campus_tls_anchors = @([ordered]@{ host = "zczx.ustc.edu.cn"; fallback_ip = "127.0.0.1"; port = $portClosedTls })
         $cfgTlsFail.http_timeout_ms = 1000
@@ -485,7 +485,7 @@ try {
     $sanitized = Protect-LogText -Text "用户dummy_secret_user拥有的权限 rn=DEADBEEF8888 password=S3cr3t!Pass99"
     $rawBodyFiltered = Extract-WltMessage -Html "<html><body>用户dummy_secret_user拥有的权限 internal_secret_body</body></html>"
     $logText = if (Test-Path $LogPath) { [System.IO.File]::ReadAllText($LogPath, [System.Text.Encoding]::UTF8) } else { "" }
-    Assert-Test (($sanitized -notlike "*dummy_secret_user*") -and ($sanitized -notlike "*S3cr3t!Pass99*") -and ($sanitized -notlike "*DEADBEEF8888*") -and ($rawBodyFiltered -notlike "*internal_secret_body*") -and ($logText -notlike "*dummy_secret_user*") -and ($logText -notlike "*S3cr3t!Pass99*") -and ($logText -notlike "*114.214.191.234*")) "S10 日志脱敏彻底抹除用户名、密码、会话 token、原始 HTML 正文与完整客户端 IP"
+    Assert-Test (($sanitized -notlike "*dummy_secret_user*") -and ($sanitized -notlike "*S3cr3t!Pass99*") -and ($sanitized -notlike "*DEADBEEF8888*") -and ($rawBodyFiltered -notlike "*internal_secret_body*") -and ($logText -notlike "*dummy_secret_user*") -and ($logText -notlike "*S3cr3t!Pass99*") -and ($logText -notlike "*202.38.64.100*")) "S10 日志脱敏彻底抹除用户名、密码、会话 token、原始 HTML 正文与完整客户端 IP"
 
     # ------------------------------------------------------------------
     # Suite 11: Auth Error Cooldown Persists Across Network Jitter
