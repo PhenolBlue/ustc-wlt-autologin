@@ -2,26 +2,32 @@
 .SYNOPSIS
     USTC 校园网 (wlt.ustc.edu.cn) 断网自动登录脚本
 .DESCRIPTION
-    定时检测外网 IPv4 连通性；一旦检测到断网或被校园网认证页劫持，在通过多维校园网环境
-    与目标页面真实性校验后，自动向 http://wlt.ustc.edu.cn/cgi-bin/ip 发送与点击「一键上网」
-    完全一致的表单请求完成登录。
+    定时检测外网 IPv4 连通性；在检测到外网断开后，依次执行网络环境检查、目标 IP 固定、
+    登录页结构与校内 IP 段校验，然后向 http://wlt.ustc.edu.cn/cgi-bin/ip 提交与点击
+    「一键上网」一致的表单请求，并二次确认外网真实恢复连通。
 
-    安全提示：由于 USTC 网络通服务器 (wlt.ustc.edu.cn / 202.38.64.59) 目前仅开放 HTTP 80 端口
-    （TCP 443 未开放），登录凭据在局域网/校园网链路上仍以 HTTP 明文 POST 传输。本脚本通过
-    校园网 HTTPS 锚点强校验（严格 OS 证书验证）、目标 IP 固定、登录页结构与校内客户端 IP 段
-    校验来防止在酒店/机场/公共 Wi-Fi 等非校园网环境下误发凭据，但这不等价于端到端 HTTPS。
+    信任模型与剩余风险说明：
+    1. 服务器身份验证：在当前校园网环境实测中，wlt.ustc.edu.cn (202.38.64.59) 仅 TCP 80 开放、
+       TCP 443 连接超时，未发现可用的 HTTPS 登录入口。HTTP 80 无法提供密码学服务器身份认证；
+       校内 HTTPS 锚点仅验证锚点自身证书，不能认证独立的 HTTP 登录连接。
+    2. 客户端网络归属：当外网不可达且校内 HTTPS 锚点可达时，可辅助排除常见无网公共门户，
+       但不能作为客户端物理归属校园网的绝对密码学证明。建议固定场所用户在 config.json 中
+       额外配置 allowed_gateway_ips 或 allowed_wifi_ssids。
+    3. 登录目标真实性：通过目标 IP 白名单、禁止重定向、登录表单结构与校内 CIDR 校验，防止
+       向无关页面误发凭据。
+    4. 传输机密性：HTTP 明文 POST 不具备传输层机密性，同网段嗅探或定向主动 MITM 仍可能截获凭据。
 .PARAMETER Configure
-    交互式配置网络通账号密码（使用当前 Windows 用户的 DPAPI 加密保存），并立即测试登录。
+    交互式配置网络通账号密码（Windows DPAPI 加密保存），并立即测试登录。
 .PARAMETER Once
     仅执行一次登录。
 .PARAMETER CheckOnly
-    仅检测当前外网连通性、校园网环境与网络通登录页状态，不执行登录。
+    仅检测当前外网连通性、辅助锚点状态与网络通登录页状态，不执行登录。
 .PARAMETER Status
-    查看后台进程、开机自启状态、当前联网状态与最近日志。
+    查看后台进程、运行版本与磁盘版本一致性、开机自启状态、当前联网状态与最近日志。
 .PARAMETER Foreground
     停止旧后台进程后在前台运行（实时打印日志，Ctrl+C 退出）。
 .PARAMETER InstallAutostart
-    安装当前用户登录开机自启（无需管理员权限）并启动后台守护进程。
+    安装当前用户登录开机自启（无需管理员权限）并重启后台守护进程至最新版本。
 .PARAMETER UninstallAutostart
     停止后台守护进程并卸载开机自启。
 .PARAMETER ConfigPath
@@ -42,7 +48,6 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Ensure UTF-8 console output when running interactively
 try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 } catch {
@@ -58,6 +63,7 @@ try {
 } catch {
 }
 
+$ScriptVersion = "2.1.0"
 $ScriptPathRaw = if (-not [string]::IsNullOrEmpty($MyInvocation.MyCommand.Path)) {
     $MyInvocation.MyCommand.Path
 } else {
@@ -86,6 +92,33 @@ function Get-PathHashHex {
     }
 }
 
+function Get-FileSha256Hex {
+    param(
+        [string]$FilePath,
+        [int]$Length = 12
+    )
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path $FilePath)) {
+        return "unknown"
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $hash = $sha.ComputeHash($fs)
+        $hex = ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+        if ($Length -gt 0 -and $Length -lt $hex.Length) {
+            return $hex.Substring(0, $Length)
+        }
+        return $hex
+    } catch {
+        return "unknown"
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+        $sha.Dispose()
+    }
+}
+
+$RunningScriptSha256 = Get-FileSha256Hex -FilePath $CanonicalScriptPath -Length 12
 $InstanceHash = Get-PathHashHex -InputPath $CanonicalScriptPath
 $DaemonMutexName = "Local\USTC_WLT_AutoLogin_$InstanceHash"
 $LogMutexName = "Local\USTC_WLT_Log_$InstanceHash"
@@ -111,9 +144,7 @@ function Protect-LogText {
     foreach ($sec in $script:SensitiveSecrets) {
         $out = $out.Replace($sec, "***")
     }
-    # Redact potential session tokens or cookie values like rn=...
     $out = [regex]::Replace($out, '(?i)\b(rn|password|passwd|pwd|token|cookie)\s*=\s*[^\s;&"'']+', '$1=***')
-    # Redact USTC username pattern in server HTML like "用户xxx拥有的权限"
     $out = [regex]::Replace($out, '用户[^\s<]{1,40}拥有的权限', '用户***拥有的权限')
     return $out
 }
@@ -149,7 +180,8 @@ function Write-Log {
         }
         Write-Host $line -ForegroundColor $color
     } else {
-        Write-Output $line
+        # 严禁使用 Write-Output，否则会污染 PowerShell 管道返回值（导致 Load-Config/Get-WltCurrentIp 返回数组或字符串）
+        [Console]::Out.WriteLine($line)
     }
 
     $logMutex = $null
@@ -167,7 +199,6 @@ function Write-Log {
             try {
                 Move-Item -Path $LogPath -Destination $backupPath -Force
             } catch {
-                # If backup file is locked, truncate instead of letting log grow unbounded
                 try {
                     [System.IO.File]::WriteAllText($LogPath, "", (New-Object System.Text.UTF8Encoding($false)))
                 } catch {
@@ -221,8 +252,8 @@ function Get-DefaultConfig {
                 port        = 443
             },
             [ordered]@{
-                host        = "mirrors.ustc.edu.cn"
-                fallback_ip = "202.38.95.110"
+                host        = "netfee.ustc.edu.cn"
+                fallback_ip = "202.38.64.246"
                 port        = 443
             }
         )
@@ -231,6 +262,8 @@ function Get-DefaultConfig {
         check_interval_seconds      = 15
         retry_interval_seconds      = 5
         max_retry_interval_seconds  = 120
+        pending_verify_seconds      = 10
+        pending_verify_poll_seconds = 2
         auth_error_cooldown_seconds = 300
         http_timeout_ms             = 2500
         max_log_size_kb             = 512
@@ -244,9 +277,9 @@ function Get-DefaultConfig {
                 expected_status = 204
             },
             [ordered]@{
-                url            = "http://www.msftconnecttest.com/connecttest.txt"
+                url             = "http://www.msftconnecttest.com/connecttest.txt"
                 expected_status = 200
-                expected_exact = "Microsoft Connect Test"
+                expected_exact  = "Microsoft Connect Test"
             }
         )
     }
@@ -268,228 +301,9 @@ function Get-ObjProp {
     return $Default
 }
 
-function ConvertTo-ClampedInt {
-    param(
-        $Value,
-        [int]$Default,
-        [int]$Min,
-        [int]$Max,
-        [string]$Name,
-        [System.Collections.ArrayList]$Warnings
-    )
-    $parsed = 0
-    if ($null -eq $Value -or -not [int]::TryParse([string]$Value, [ref]$parsed)) {
-        [void]$Warnings.Add("配置项 $Name 无效，已回退默认值 $Default")
-        return $Default
-    }
-    if ($parsed -lt $Min) {
-        [void]$Warnings.Add("配置项 $Name=$parsed 小于下限 $Min，已修正为 $Min")
-        return $Min
-    }
-    if ($parsed -gt $Max) {
-        [void]$Warnings.Add("配置项 $Name=$parsed 大于上限 $Max，已修正为 $Max")
-        return $Max
-    }
-    return $parsed
-}
-
-function Test-ValidHttpUrl {
-    param([string]$Url)
-    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
-    $u = $null
-    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$u)) { return $false }
-    return ($u.Scheme -eq "http" -or $u.Scheme -eq "https")
-}
-
-function Normalize-Config {
-    param([System.Collections.IDictionary]$Config)
-
-    $defaults = Get-DefaultConfig
-    $warnings = New-Object System.Collections.ArrayList
-
-    $modeStr = ([string]$Config.mode).Trim().ToLowerInvariant()
-    if ($modeStr -notin @("oneclick", "set")) {
-        [void]$warnings.Add("配置项 mode='$modeStr' 无效，已回退为 'oneclick'")
-        $Config.mode = "oneclick"
-    } else {
-        $Config.mode = $modeStr
-    }
-
-    $Config.type = ConvertTo-ClampedInt -Value $Config.type -Default 0 -Min 0 -Max 20 -Name "type" -Warnings $warnings
-    $Config.exp = ConvertTo-ClampedInt -Value $Config.exp -Default 0 -Min 0 -Max 86400 -Name "exp" -Warnings $warnings
-    $Config.check_interval_seconds = ConvertTo-ClampedInt -Value $Config.check_interval_seconds -Default 15 -Min 5 -Max 3600 -Name "check_interval_seconds" -Warnings $warnings
-    $Config.retry_interval_seconds = ConvertTo-ClampedInt -Value $Config.retry_interval_seconds -Default 5 -Min 5 -Max 600 -Name "retry_interval_seconds" -Warnings $warnings
-    $Config.max_retry_interval_seconds = ConvertTo-ClampedInt -Value $Config.max_retry_interval_seconds -Default 120 -Min $Config.retry_interval_seconds -Max 1800 -Name "max_retry_interval_seconds" -Warnings $warnings
-    $Config.auth_error_cooldown_seconds = ConvertTo-ClampedInt -Value $Config.auth_error_cooldown_seconds -Default 300 -Min 60 -Max 86400 -Name "auth_error_cooldown_seconds" -Warnings $warnings
-    $Config.http_timeout_ms = ConvertTo-ClampedInt -Value $Config.http_timeout_ms -Default 2500 -Min 1000 -Max 15000 -Name "http_timeout_ms" -Warnings $warnings
-    $Config.max_log_size_kb = ConvertTo-ClampedInt -Value $Config.max_log_size_kb -Default 512 -Min 64 -Max 10240 -Name "max_log_size_kb" -Warnings $warnings
-
-    if (-not (Test-ValidHttpUrl -Url ([string]$Config.wlt_url))) {
-        [void]$warnings.Add("配置项 wlt_url 无效，已回退默认值")
-        $Config.wlt_url = $defaults.wlt_url
-    }
-    if (-not [string]::IsNullOrWhiteSpace([string]$Config.wlt_fallback_url) -and -not (Test-ValidHttpUrl -Url ([string]$Config.wlt_fallback_url))) {
-        [void]$warnings.Add("配置项 wlt_fallback_url 无效，已回退默认值")
-        $Config.wlt_fallback_url = $defaults.wlt_fallback_url
-    }
-
-    $Config.allowed_wlt_hosts = @($Config.allowed_wlt_hosts | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-    if ($Config.allowed_wlt_hosts.Count -eq 0) { $Config.allowed_wlt_hosts = $defaults.allowed_wlt_hosts }
-
-    $Config.allowed_wlt_ips = @($Config.allowed_wlt_ips | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-    if ($Config.allowed_wlt_ips.Count -eq 0) { $Config.allowed_wlt_ips = $defaults.allowed_wlt_ips }
-
-    $Config.allowed_client_cidrs = @($Config.allowed_client_cidrs | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-    if ($Config.allowed_client_cidrs.Count -eq 0) { $Config.allowed_client_cidrs = $defaults.allowed_client_cidrs }
-
-    $Config.campus_tls_anchors = @($Config.campus_tls_anchors | Where-Object { $null -ne $_ })
-    if ($Config.campus_tls_anchors.Count -eq 0) { $Config.campus_tls_anchors = $defaults.campus_tls_anchors }
-
-    $Config.allowed_gateway_ips = @($Config.allowed_gateway_ips | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-    $Config.allowed_wifi_ssids = @($Config.allowed_wifi_ssids | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-
-    $validEps = @($Config.check_endpoints | Where-Object {
-        $u = [string](Get-ObjProp -Obj $_ -Name "url" -Default "")
-        Test-ValidHttpUrl -Url $u
-    })
-    if ($validEps.Count -eq 0) {
-        [void]$warnings.Add("配置项 check_endpoints 为空或全部无效，已回退默认探测点")
-        $Config.check_endpoints = $defaults.check_endpoints
-    } else {
-        $Config.check_endpoints = $validEps
-    }
-
-    $Config.require_campus_anchor = [bool]$Config.require_campus_anchor
-
-    foreach ($w in $warnings) {
-        Write-Log $w -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
-    }
-    return $Config
-}
-
-function Load-Config {
-    param([string]$Path)
-
-    $cfg = Get-DefaultConfig
-    if (-not (Test-Path $Path)) {
-        return $null
-    }
-
-    try {
-        $raw = Get-Content -Path $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-    } catch {
-        throw "配置文件 $Path JSON 格式解析失败: $($_.Exception.Message)"
-    }
-    if ($null -eq $raw) {
-        throw "配置文件 $Path 内容为空。"
-    }
-
-    foreach ($key in @($cfg.Keys)) {
-        if ($null -ne $raw.PSObject.Properties[$key]) {
-            $cfg[$key] = $raw.$key
-        }
-    }
-
-    $cfg = Normalize-Config -Config $cfg
-
-    # Register sensitive fields for log redaction
-    $secrets = @([string]$cfg.username, [string]$cfg.password, [string]$cfg.password_encrypted)
-    Set-LogRedactionSecrets -Secrets $secrets
-
-    if (-not [string]::IsNullOrEmpty([string]$cfg.password) -and [string]::IsNullOrEmpty([string]$cfg.password_encrypted)) {
-        Write-Log "安全提示：config.json 正在使用明文 password，建议运行 setup_account.bat 改用 DPAPI 加密保存。" -Level "WARN" -MaxLogSizeKB $cfg.max_log_size_kb
-    }
-
-    return $cfg
-}
-
-function Set-RestrictiveFileAcl {
-    param([string]$FilePath)
-    try {
-        $acl = New-Object System.Security.AccessControl.FileSecurity
-        # Disable inheritance and remove inherited rules
-        $acl.SetAccessRuleProtection($true, $false)
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-        $systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-        $adminSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
-
-        foreach ($sid in @($currentUser, $systemSid, $adminSid)) {
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                $sid,
-                [System.Security.AccessControl.FileSystemRights]::FullControl,
-                [System.Security.AccessControl.AccessControlType]::Allow
-            )
-            $acl.AddAccessRule($rule)
-        }
-        Set-Acl -Path $FilePath -AclObject $acl
-    } catch {
-        # Best effort: do not fail config save if ACL adjustment is denied
-    }
-}
-
-function Save-Config {
-    param(
-        [System.Collections.IDictionary]$Config,
-        [string]$Path
-    )
-    $parentDir = Split-Path -Parent $Path
-    if (-not [string]::IsNullOrEmpty($parentDir) -and -not (Test-Path $parentDir)) {
-        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
-    }
-
-    $json = $Config | ConvertTo-Json -Depth 6
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $tmpPath = "$Path.$PID.$([guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
-
-    try {
-        # Write to temp file and flush before atomic replace
-        $bytes = $utf8NoBom.GetBytes($json)
-        $fs = New-Object System.IO.FileStream($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-        try {
-            $fs.Write($bytes, 0, $bytes.Length)
-            $fs.Flush($true)
-        } finally {
-            $fs.Dispose()
-        }
-
-        Set-RestrictiveFileAcl -FilePath $tmpPath
-
-        if (Test-Path $Path) {
-            [System.IO.File]::Replace($tmpPath, $Path, $null)
-        } else {
-            [System.IO.File]::Move($tmpPath, $Path)
-        }
-        Set-RestrictiveFileAcl -FilePath $Path
-    } finally {
-        if (Test-Path $tmpPath) {
-            Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-function Get-PlainPassword {
-    param([System.Collections.IDictionary]$Config)
-
-    if (-not [string]::IsNullOrEmpty([string]$Config.password_encrypted)) {
-        try {
-            $secure = ConvertTo-SecureString ([string]$Config.password_encrypted)
-            $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-            try {
-                $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-                Set-LogRedactionSecrets -Secrets @([string]$Config.username, $plain, [string]$Config.password_encrypted)
-                return $plain
-            } finally {
-                [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-            }
-        } catch {
-            throw "解密 password_encrypted 失败（可能是其他用户/电脑生成的配置），请重新运行配置脚本。"
-        }
-    }
-    return [string]$Config.password
-}
-
-function ConvertTo-UInt32IPv4 {
+function ConvertTo-UInt64IPv4 {
     param([string]$IpString)
+    if ([string]::IsNullOrWhiteSpace($IpString)) { return $null }
     $ipObj = $null
     if (-not [System.Net.IPAddress]::TryParse($IpString, [ref]$ipObj)) { return $null }
     if ($ipObj.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $null }
@@ -497,17 +311,33 @@ function ConvertTo-UInt32IPv4 {
     return ([uint64]$b[0] * 16777216) + ([uint64]$b[1] * 65536) + ([uint64]$b[2] * 256) + [uint64]$b[3]
 }
 
+function Test-ValidIPv4Cidr {
+    param(
+        [string]$Cidr,
+        [int]$MinPrefix = 8,
+        [int]$MaxPrefix = 32
+    )
+    if ([string]::IsNullOrWhiteSpace($Cidr)) { return $false }
+    $parts = $Cidr.Split('/')
+    if ($parts.Length -ne 2) { return $false }
+    $prefix = 0
+    if (-not [int]::TryParse($parts[1], [ref]$prefix)) { return $false }
+    if ($prefix -lt $MinPrefix -or $prefix -gt $MaxPrefix) { return $false }
+    return ($null -ne (ConvertTo-UInt64IPv4 -IpString $parts[0]))
+}
+
 function Test-IPv4InCidr {
     param(
         [string]$IpString,
         [string]$Cidr
     )
+    if ([string]::IsNullOrWhiteSpace($Cidr)) { return $false }
     $parts = $Cidr.Split('/')
     if ($parts.Length -ne 2) { return $false }
     $prefix = 0
     if (-not [int]::TryParse($parts[1], [ref]$prefix) -or $prefix -lt 0 -or $prefix -gt 32) { return $false }
-    $ipVal = ConvertTo-UInt32IPv4 -IpString $IpString
-    $netVal = ConvertTo-UInt32IPv4 -IpString $parts[0]
+    $ipVal = ConvertTo-UInt64IPv4 -IpString $IpString
+    $netVal = ConvertTo-UInt64IPv4 -IpString $parts[0]
     if ($null -eq $ipVal -or $null -eq $netVal) { return $false }
     if ($prefix -eq 0) { return $true }
     $shift = 32 - $prefix
@@ -546,8 +376,329 @@ function Test-IsPublicIPv4 {
         "224.0.0.0/4",
         "240.0.0.0/4"
     )
-    if ($null -eq (ConvertTo-UInt32IPv4 -IpString $IpString)) { return $false }
+    if ($null -eq (ConvertTo-UInt64IPv4 -IpString $IpString)) { return $false }
     return -not (Test-IPv4InCidrList -IpString $IpString -CidrList $nonPublic)
+}
+
+function ConvertTo-StrictBool {
+    <#
+    .SYNOPSIS
+        严格 Fail-Closed 布尔值解析：仅接受原生布尔类型，null/空串/字符串/数字/数组/对象一律拒绝并回退安全默认值。
+    #>
+    param(
+        $Value,
+        [bool]$Default,
+        [string]$Name,
+        [System.Collections.ArrayList]$Warnings
+    )
+    if ($Value -is [bool]) {
+        return $Value
+    }
+    $typeDesc = if ($null -eq $Value) { "null" } else { $Value.GetType().Name }
+    [void]$Warnings.Add("安全配置项 $Name 类型异常（$typeDesc，必须为 JSON 布尔值 true/false），已按 Fail-Closed 回退为 $Default")
+    return $Default
+}
+
+function ConvertTo-ClampedInt {
+    param(
+        $Value,
+        [int]$Default,
+        [int]$Min,
+        [int]$Max,
+        [string]$Name,
+        [System.Collections.ArrayList]$Warnings
+    )
+    if ($null -eq $Value -or ($Value -is [bool]) -or ($Value -is [System.Array]) -or ($Value -is [System.Collections.IDictionary]) -or ($Value -is [PSCustomObject])) {
+        [void]$Warnings.Add("配置项 $Name 类型无效，已回退默认值 $Default")
+        return $Default
+    }
+    $parsed = 0
+    if (-not [int]::TryParse([string]$Value, [ref]$parsed)) {
+        [void]$Warnings.Add("配置项 $Name 无效，已回退默认值 $Default")
+        return $Default
+    }
+    if ($parsed -lt $Min) {
+        [void]$Warnings.Add("配置项 $Name=$parsed 小于下限 $Min，已修正为 $Min")
+        return $Min
+    }
+    if ($parsed -gt $Max) {
+        [void]$Warnings.Add("配置项 $Name=$parsed 大于上限 $Max，已修正为 $Max")
+        return $Max
+    }
+    return $parsed
+}
+
+function Test-ValidHttpUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    $u = $null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$u)) { return $false }
+    return ($u.Scheme -eq "http" -or $u.Scheme -eq "https")
+}
+
+function ConvertTo-StrictStringArray {
+    param(
+        $Value,
+        [string[]]$Default,
+        [string]$Name,
+        [scriptblock]$ItemValidator,
+        [bool]$AllowEmpty,
+        [System.Collections.ArrayList]$Warnings
+    )
+    if ($null -eq $Value) {
+        if (-not $AllowEmpty) {
+            [void]$Warnings.Add("安全配置项 $Name 为 null，已按 Fail-Closed 回退默认值")
+            return $Default
+        }
+        return @()
+    }
+    if (-not ($Value -is [System.Array]) -and -not ($Value -is [System.Collections.IList])) {
+        [void]$Warnings.Add("安全配置项 $Name 不是数组类型，已按 Fail-Closed 回退默认值")
+        return $Default
+    }
+    $valid = New-Object System.Collections.ArrayList
+    foreach ($item in $Value) {
+        if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) {
+            $trimmed = $item.Trim()
+            $ok = $true
+            if ($null -ne $ItemValidator) {
+                $ok = [bool](& $ItemValidator $trimmed)
+            }
+            if ($ok) {
+                [void]$valid.Add($trimmed)
+            } else {
+                [void]$Warnings.Add("安全配置项 $Name 包含非法条目，已忽略")
+            }
+        } else {
+            [void]$Warnings.Add("安全配置项 $Name 包含非字符串条目，已忽略")
+        }
+    }
+    if ($valid.Count -eq 0 -and -not $AllowEmpty) {
+        [void]$Warnings.Add("安全配置项 $Name 无有效条目，已按 Fail-Closed 回退默认值")
+        return $Default
+    }
+    return @($valid.ToArray())
+}
+
+function Normalize-Config {
+    param([System.Collections.IDictionary]$Config)
+
+    $defaults = Get-DefaultConfig
+    $warnings = New-Object System.Collections.ArrayList
+
+    $modeRaw = $Config.mode
+    $modeStr = if ($modeRaw -is [string]) { $modeRaw.Trim().ToLowerInvariant() } else { "" }
+    if ($modeStr -notin @("oneclick", "set")) {
+        [void]$warnings.Add("配置项 mode 无效，已回退为 'oneclick'")
+        $Config.mode = "oneclick"
+    } else {
+        $Config.mode = $modeStr
+    }
+
+    $Config.type = ConvertTo-ClampedInt -Value $Config.type -Default 0 -Min 0 -Max 20 -Name "type" -Warnings $warnings
+    $Config.exp = ConvertTo-ClampedInt -Value $Config.exp -Default 0 -Min 0 -Max 86400 -Name "exp" -Warnings $warnings
+    $Config.check_interval_seconds = ConvertTo-ClampedInt -Value $Config.check_interval_seconds -Default 15 -Min 5 -Max 3600 -Name "check_interval_seconds" -Warnings $warnings
+    $Config.retry_interval_seconds = ConvertTo-ClampedInt -Value $Config.retry_interval_seconds -Default 5 -Min 5 -Max 600 -Name "retry_interval_seconds" -Warnings $warnings
+    $Config.max_retry_interval_seconds = ConvertTo-ClampedInt -Value $Config.max_retry_interval_seconds -Default 120 -Min $Config.retry_interval_seconds -Max 1800 -Name "max_retry_interval_seconds" -Warnings $warnings
+    $Config.pending_verify_seconds = ConvertTo-ClampedInt -Value $Config.pending_verify_seconds -Default 10 -Min 3 -Max 60 -Name "pending_verify_seconds" -Warnings $warnings
+    $Config.pending_verify_poll_seconds = ConvertTo-ClampedInt -Value $Config.pending_verify_poll_seconds -Default 2 -Min 1 -Max 10 -Name "pending_verify_poll_seconds" -Warnings $warnings
+    $Config.auth_error_cooldown_seconds = ConvertTo-ClampedInt -Value $Config.auth_error_cooldown_seconds -Default 300 -Min 60 -Max 86400 -Name "auth_error_cooldown_seconds" -Warnings $warnings
+    $Config.http_timeout_ms = ConvertTo-ClampedInt -Value $Config.http_timeout_ms -Default 2500 -Min 1000 -Max 15000 -Name "http_timeout_ms" -Warnings $warnings
+    $Config.max_log_size_kb = ConvertTo-ClampedInt -Value $Config.max_log_size_kb -Default 512 -Min 64 -Max 10240 -Name "max_log_size_kb" -Warnings $warnings
+
+    # Fail-Closed 严格布尔校验：任何非原生 bool 均回退 true
+    $Config.require_campus_anchor = ConvertTo-StrictBool -Value $Config.require_campus_anchor -Default $true -Name "require_campus_anchor" -Warnings $warnings
+
+    if (-not ($Config.wlt_url -is [string]) -or -not (Test-ValidHttpUrl -Url $Config.wlt_url)) {
+        [void]$warnings.Add("配置项 wlt_url 无效，已回退默认值")
+        $Config.wlt_url = $defaults.wlt_url
+    }
+    if ($null -eq $Config.wlt_fallback_url) {
+        $Config.wlt_fallback_url = ""
+    } elseif (-not ($Config.wlt_fallback_url -is [string]) -or (-not [string]::IsNullOrWhiteSpace($Config.wlt_fallback_url) -and -not (Test-ValidHttpUrl -Url $Config.wlt_fallback_url))) {
+        [void]$warnings.Add("配置项 wlt_fallback_url 无效，已回退默认值")
+        $Config.wlt_fallback_url = $defaults.wlt_fallback_url
+    }
+
+    $Config.allowed_wlt_hosts = @(ConvertTo-StrictStringArray -Value $Config.allowed_wlt_hosts -Default $defaults.allowed_wlt_hosts -Name "allowed_wlt_hosts" -ItemValidator { param($s) $s -match '^[a-zA-Z0-9\.\-]+$' } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
+    $Config.allowed_wlt_ips = @(ConvertTo-StrictStringArray -Value $Config.allowed_wlt_ips -Default $defaults.allowed_wlt_ips -Name "allowed_wlt_ips" -ItemValidator { param($s) $null -ne (ConvertTo-UInt64IPv4 -IpString $s) } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
+    $Config.allowed_client_cidrs = @(ConvertTo-StrictStringArray -Value $Config.allowed_client_cidrs -Default $defaults.allowed_client_cidrs -Name "allowed_client_cidrs" -ItemValidator { param($s) Test-ValidIPv4Cidr -Cidr $s -MinPrefix 8 -MaxPrefix 32 } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
+    $Config.allowed_gateway_ips = @(ConvertTo-StrictStringArray -Value $Config.allowed_gateway_ips -Default @() -Name "allowed_gateway_ips" -ItemValidator { param($s) $null -ne (ConvertTo-UInt64IPv4 -IpString $s) } -AllowEmpty $true -Warnings $warnings | Where-Object { $null -ne $_ })
+    $Config.allowed_wifi_ssids = @(ConvertTo-StrictStringArray -Value $Config.allowed_wifi_ssids -Default @() -Name "allowed_wifi_ssids" -ItemValidator $null -AllowEmpty $true -Warnings $warnings | Where-Object { $null -ne $_ })
+
+    $validAnchors = New-Object System.Collections.ArrayList
+    if (($Config.campus_tls_anchors -is [System.Array]) -or ($Config.campus_tls_anchors -is [System.Collections.IList])) {
+        foreach ($a in $Config.campus_tls_anchors) {
+            if ($null -eq $a) { continue }
+            $ah = Get-ObjProp -Obj $a -Name "host" -Default $null
+            $af = Get-ObjProp -Obj $a -Name "fallback_ip" -Default ""
+            $ap = Get-ObjProp -Obj $a -Name "port" -Default 443
+            $portInt = 443
+            $portOk = [int]::TryParse([string]$ap, [ref]$portInt) -and $portInt -ge 1 -and $portInt -le 65535
+            $fbOk = [string]::IsNullOrWhiteSpace([string]$af) -or ($null -ne (ConvertTo-UInt64IPv4 -IpString ([string]$af)))
+            if (($ah -is [string]) -and -not [string]::IsNullOrWhiteSpace($ah) -and $portOk -and $fbOk) {
+                [void]$validAnchors.Add([ordered]@{
+                    host        = $ah.Trim()
+                    fallback_ip = ([string]$af).Trim()
+                    port        = $portInt
+                })
+            }
+        }
+    }
+    if ($validAnchors.Count -eq 0) {
+        [void]$warnings.Add("安全配置项 campus_tls_anchors 无有效条目，已按 Fail-Closed 回退默认锚点")
+        $Config.campus_tls_anchors = $defaults.campus_tls_anchors
+    } else {
+        $Config.campus_tls_anchors = @($validAnchors.ToArray())
+    }
+
+    $validEps = New-Object System.Collections.ArrayList
+    if (($Config.check_endpoints -is [System.Array]) -or ($Config.check_endpoints -is [System.Collections.IList])) {
+        foreach ($ep in $Config.check_endpoints) {
+            $u = Get-ObjProp -Obj $ep -Name "url" -Default $null
+            if (($u -is [string]) -and (Test-ValidHttpUrl -Url $u)) {
+                [void]$validEps.Add($ep)
+            }
+        }
+    }
+    if ($validEps.Count -eq 0) {
+        [void]$warnings.Add("配置项 check_endpoints 为空或全部无效，已回退默认探测点")
+        $Config.check_endpoints = $defaults.check_endpoints
+    } else {
+        $Config.check_endpoints = @($validEps.ToArray())
+    }
+
+    foreach ($w in $warnings) {
+        Write-Log $w -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+    }
+    return $Config
+}
+
+function Load-Config {
+    param([string]$Path)
+
+    $cfg = Get-DefaultConfig
+    if (-not (Test-Path $Path)) {
+        return $null
+    }
+
+    try {
+        $raw = Get-Content -Path $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        throw "配置文件 $Path JSON 格式解析失败: $($_.Exception.Message)"
+    }
+    if ($null -eq $raw) {
+        throw "配置文件 $Path 内容为空。"
+    }
+
+    foreach ($key in @($cfg.Keys)) {
+        if ($null -ne $raw.PSObject.Properties[$key]) {
+            $cfg[$key] = $raw.$key
+        }
+    }
+
+    $cfg = Normalize-Config -Config $cfg
+
+    $secrets = @([string]$cfg.username, [string]$cfg.password, [string]$cfg.password_encrypted)
+    Set-LogRedactionSecrets -Secrets $secrets
+
+    if (-not [string]::IsNullOrEmpty([string]$cfg.password) -and [string]::IsNullOrEmpty([string]$cfg.password_encrypted)) {
+        Write-Log "安全提示：config.json 正在使用明文 password，建议运行 setup_account.bat 改用 DPAPI 加密保存。" -Level "WARN" -MaxLogSizeKB $cfg.max_log_size_kb
+    }
+
+    return $cfg
+}
+
+function Set-RestrictiveFileAcl {
+    <#
+    .SYNOPSIS
+        仅操作 DACL（AccessControlSections::Access），避免普通用户权限下 Set-Acl 触发 SeSecurityPrivilege 报错。
+    #>
+    param([string]$FilePath)
+    $fi = New-Object System.IO.FileInfo($FilePath)
+    $acl = $fi.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+    $acl.SetAccessRuleProtection($true, $false)
+
+    # 清除原有显式规则，仅保留当前用户 + SYSTEM + Administrators
+    $existingRules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    foreach ($r in $existingRules) {
+        [void]$acl.RemoveAccessRule($r)
+    }
+
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+
+    foreach ($sid in @($currentUser, $systemSid, $adminSid)) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $sid,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.AddAccessRule($rule)
+    }
+    $fi.SetAccessControl($acl)
+}
+
+function Save-Config {
+    param(
+        [System.Collections.IDictionary]$Config,
+        [string]$Path
+    )
+    $parentDir = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrEmpty($parentDir) -and -not (Test-Path $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
+
+    $json = $Config | ConvertTo-Json -Depth 6
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $tmpPath = "$Path.$PID.$([guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
+
+    try {
+        $bytes = $utf8NoBom.GetBytes($json)
+        $fs = New-Object System.IO.FileStream($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        } finally {
+            $fs.Dispose()
+        }
+
+        Set-RestrictiveFileAcl -FilePath $tmpPath
+
+        if (Test-Path $Path) {
+            # Windows PowerShell 5.1 中必须使用 [NullString]::Value 传入真正的 CLR null，否则 $null 会被转为 "" 导致 Replace 报错
+            [System.IO.File]::Replace($tmpPath, $Path, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmpPath, $Path)
+        }
+        Set-RestrictiveFileAcl -FilePath $Path
+    } finally {
+        if (Test-Path $tmpPath) {
+            Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-PlainPassword {
+    param([System.Collections.IDictionary]$Config)
+
+    if (-not [string]::IsNullOrEmpty([string]$Config.password_encrypted)) {
+        try {
+            $secure = ConvertTo-SecureString ([string]$Config.password_encrypted)
+            $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+            try {
+                $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+                Set-LogRedactionSecrets -Secrets @([string]$Config.username, $plain, [string]$Config.password_encrypted)
+                return $plain
+            } finally {
+                [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+            }
+        } catch {
+            throw "解密 password_encrypted 失败（可能是其他用户/电脑生成的配置），请重新运行配置脚本。"
+        }
+    }
+    return [string]$Config.password
 }
 
 function Resolve-IPv4WithTimeout {
@@ -635,9 +786,8 @@ function Invoke-DirectHttp {
     $req.ReadWriteTimeout = $TimeoutMs
     $req.AllowAutoRedirect = $false
     $req.KeepAlive = $false
-    # 明确绕过系统代理，确保连通性检测与 WLT 认证请求均直连校园网
     $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
-    $req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) USTC-WLT-AutoLogin/2.0"
+    $req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) USTC-WLT-AutoLogin/$ScriptVersion"
     if (-not [string]::IsNullOrEmpty($effectiveHost)) {
         $req.Host = $effectiveHost
     }
@@ -736,8 +886,9 @@ function Test-InternetConnected {
 function Test-StrictTlsAnchor {
     <#
     .SYNOPSIS
-        通过直连 IPv4 + 严格 OS X.509 证书链与主机名校验（SNI）验证指定 USTC 校内 HTTPS 锚点是否真实可达。
-        绝不忽略任何证书错误。
+        通过直连 IPv4 + 严格 OS X.509 证书链与主机名校验（SNI）验证指定 USTC HTTPS 锚点是否可达。
+        注意：该校验仅证明对应 HTTPS 锚点服务器身份及其在当前网络下的可达性，不能单独证明客户端
+        物理归属校园网，也不能认证后续独立的 HTTP 80 连接。绝不忽略任何证书错误。
     #>
     param(
         [string]$AnchorHost,
@@ -774,7 +925,6 @@ function Test-StrictTlsAnchor {
             $tcp.ReceiveTimeout = $TimeoutMs
             $tcp.SendTimeout = $TimeoutMs
 
-            # Strict OS certificate & hostname validation: ONLY SslPolicyErrors::None is accepted
             $cb = [System.Net.Security.RemoteCertificateValidationCallback]{
                 param($sender, $cert, $chain, $sslPolicyErrors)
                 return ($sslPolicyErrors -eq [System.Net.Security.SslPolicyErrors]::None)
@@ -807,16 +957,33 @@ function Test-StrictTlsAnchor {
     }
 }
 
+function Get-CurrentDefaultGateways {
+    try {
+        return @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | ForEach-Object { $_.NextHop } | Where-Object { $_ -and $_ -ne "0.0.0.0" } | Select-Object -Unique)
+    } catch {
+        return @()
+    }
+}
+
+function Get-CurrentWifiSsid {
+    try {
+        $wlanOut = & netsh.exe wlan show interfaces 2>$null
+        foreach ($line in $wlanOut) {
+            if ($line -match '^\s*SSID\s*:\s*(.+)$') {
+                return $Matches[1].Trim()
+            }
+        }
+    } catch {
+    }
+    return ""
+}
+
 function Test-OptionalLocalNetworkPins {
     param([System.Collections.IDictionary]$Config)
 
-    $allowedGws = @($Config.allowed_gateway_ips)
+    $allowedGws = @($Config.allowed_gateway_ips | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($allowedGws.Count -gt 0) {
-        $currentGws = @()
-        try {
-            $currentGws = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | ForEach-Object { $_.NextHop } | Where-Object { $_ -and $_ -ne "0.0.0.0" })
-        } catch {
-        }
+        $currentGws = @(Get-CurrentDefaultGateways)
         $gwMatched = $false
         foreach ($g in $currentGws) {
             if ($allowedGws -contains $g) { $gwMatched = $true; break }
@@ -826,19 +993,9 @@ function Test-OptionalLocalNetworkPins {
         }
     }
 
-    $allowedSsids = @($Config.allowed_wifi_ssids)
+    $allowedSsids = @($Config.allowed_wifi_ssids | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($allowedSsids.Count -gt 0) {
-        $currentSsid = ""
-        try {
-            $wlanOut = & netsh.exe wlan show interfaces 2>$null
-            foreach ($line in $wlanOut) {
-                if ($line -match '^\s*SSID\s*:\s*(.+)$') {
-                    $currentSsid = $Matches[1].Trim()
-                    break
-                }
-            }
-        } catch {
-        }
+        $currentSsid = Get-CurrentWifiSsid
         if ([string]::IsNullOrEmpty($currentSsid) -or ($allowedSsids -notcontains $currentSsid)) {
             return [pscustomobject]@{ Passed = $false; Reason = "当前 Wi-Fi SSID 不在 allowed_wifi_ssids 白名单内" }
         }
@@ -850,7 +1007,8 @@ function Test-OptionalLocalNetworkPins {
 function Test-CampusNetworkEnvironment {
     <#
     .SYNOPSIS
-        验证当前是否处于真实 USTC 校园网环境（支持有线、无线、宿舍路由器、系统代理与 DNS 异常场景）。
+        辅助性环境准入检查（可选网关/SSID 绑定 + USTC HTTPS 锚点可达性与证书校验）。
+        说明：锚点可达仅在“外网不可达”前提下用于排除常见离线公共门户，不等价于校园网强身份认证。
     #>
     param([System.Collections.IDictionary]$Config)
 
@@ -865,7 +1023,7 @@ function Test-CampusNetworkEnvironment {
     if (-not $Config.require_campus_anchor) {
         return [pscustomobject]@{
             IsCampus = $true
-            Reason   = "已按配置跳过校园网 TLS 锚点校验"
+            Reason   = "已按配置跳过 HTTPS 锚点辅助校验"
         }
     }
 
@@ -879,14 +1037,14 @@ function Test-CampusNetworkEnvironment {
         if ($res.Passed) {
             return [pscustomobject]@{
                 IsCampus = $true
-                Reason   = "校园网 HTTPS 锚点校验通过（$($res.Anchor), $($res.Protocol)）"
+                Reason   = "USTC HTTPS 锚点可达性校验通过（$($res.Anchor), $($res.Protocol)；仅辅助排除离线公共门户）"
             }
         }
     }
 
     return [pscustomobject]@{
         IsCampus = $false
-        Reason   = "未能通过任何 USTC 校内 HTTPS 锚点证书校验（可能不在校园网环境，例如酒店/机场/公共 Wi-Fi/热点或本地网络未就绪）"
+        Reason   = "未能通过任何 USTC HTTPS 锚点证书校验（可能处于酒店/机场/热点等离线公共网络，或本地网络尚未就绪）"
     }
 }
 
@@ -931,7 +1089,6 @@ function Get-VerifiedWltTargets {
         }
     }
 
-    # 仅当主地址未产出可用目标且回退 IP 位于白名单中时，追加回退地址（兼容 DNS 异常场景）
     if (-not [string]::IsNullOrWhiteSpace([string]$Config.wlt_fallback_url)) {
         $fu = [System.Uri]$Config.wlt_fallback_url
         if ($allowedIps -contains $fu.Host) {
@@ -963,10 +1120,6 @@ function Get-VerifiedWltTargets {
 }
 
 function Test-WltLoginPageValid {
-    <#
-    .SYNOPSIS
-        严格校验网络通登录页结构与客户端 IP 段，未通过校验时禁止提交凭据。
-    #>
     param(
         [string]$Html,
         [System.Collections.IDictionary]$Config
@@ -976,7 +1129,6 @@ function Test-WltLoginPageValid {
         return [pscustomobject]@{ Valid = $false; Ip = ""; Reason = "页面内容为空" }
     }
 
-    # 1. 提取隐藏字段 ip（兼容 name/value 属性顺序变化）
     $ipMatch = [regex]::Match($Html, '<input\b[^>]*\bname\s*=\s*["'']?ip["'']?[^>]*\bvalue\s*=\s*["'']?([0-9\.]+)["'']?[^>]*>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     if (-not $ipMatch.Success) {
         $ipMatch = [regex]::Match($Html, '<input\b[^>]*\bvalue\s*=\s*["'']?([0-9\.]+)["'']?[^>]*\bname\s*=\s*["'']?ip["'']?[^>]*>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
@@ -985,16 +1137,14 @@ function Test-WltLoginPageValid {
         return [pscustomobject]@{ Valid = $false; Ip = ""; Reason = "未在页面中找到网络通隐藏字段 ip" }
     }
     $clientIp = $ipMatch.Groups[1].Value
-    if ($null -eq (ConvertTo-UInt32IPv4 -IpString $clientIp)) {
+    if ($null -eq (ConvertTo-UInt64IPv4 -IpString $clientIp)) {
         return [pscustomobject]@{ Valid = $false; Ip = ""; Reason = "页面中的 ip 字段不是合法 IPv4 地址" }
     }
 
-    # 2. 校验提取到的客户端 IP 属于 USTC 校园网 IP 段
     if (-not (Test-IPv4InCidrList -IpString $clientIp -CidrList @($Config.allowed_client_cidrs))) {
         return [pscustomobject]@{ Valid = $false; Ip = $clientIp; Reason = "页面返回的客户端 IP ($(Format-MaskedIp $clientIp)) 不属于 USTC 校园网网段" }
     }
 
-    # 3. 校验网络通表单核心结构（form action/method、cmd=login、name/password 字段、一键上网按钮及 USTC 页面特征）
     $hasForm = [regex]::IsMatch($Html, '<form\b[^>]*\baction\s*=\s*["'']?/cgi-bin/ip["'']?[^>]*\bmethod\s*=\s*["'']?post["'']?', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     $hasCmdLogin = [regex]::IsMatch($Html, '<input\b[^>]*\bname\s*=\s*["'']?cmd["'']?[^>]*\bvalue\s*=\s*["'']?login["'']?', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     $hasUserInput = [regex]::IsMatch($Html, '<input\b[^>]*\bname\s*=\s*["'']?name["'']?', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
@@ -1014,7 +1164,7 @@ function Test-WltLoginPageValid {
     return [pscustomobject]@{
         Valid  = $true
         Ip     = $clientIp
-        Reason = "通过网络通页面真实性校验"
+        Reason = "通过网络通页面特征校验"
     }
 }
 
@@ -1038,7 +1188,7 @@ function Get-WltCurrentIp {
 
             $check = Test-WltLoginPageValid -Html $res.Body -Config $Config
             if (-not $check.Valid) {
-                Write-Log "安全拦截：登录页真实性校验未通过（$($check.Reason)），拒绝提交凭据。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+                Write-Log "安全拦截：登录页特征校验未通过（$($check.Reason)），拒绝提交凭据。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
                 continue
             }
 
@@ -1056,10 +1206,6 @@ function Get-WltCurrentIp {
 }
 
 function Extract-WltMessage {
-    <#
-    .SYNOPSIS
-        仅提取网络通“信息：...”短提示，绝不将整段原始 HTML 正文（可能含用户名/Cookie）写入日志。
-    #>
     param([string]$Html)
     if ([string]::IsNullOrWhiteSpace($Html)) { return "" }
     $infoMatch = [regex]::Match($Html, '信息[：:]\s*(?:<br\s*/?>\s*)?([^<\r\n]{1,120})', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
@@ -1070,6 +1216,15 @@ function Extract-WltMessage {
 }
 
 function Invoke-WltLogin {
+    <#
+    .SYNOPSIS
+        执行网络通登录并严格区分 5 种明确结果状态：
+        - ConfirmedOnline : 服务端受理且外网连通探测已确认恢复（唯一 Success=$true 状态）
+        - AcceptedPending : 服务端返回受理成功，但外网尚未确认恢复（Success=$false, PendingPropagation=$true）
+        - AuthError       : 明确认证/账号错误（触发长冷却）
+        - CampusBlocked   : 环境/目标/页面校验未通过，未发送凭据
+        - Failed          : 请求失败或未生效
+    #>
     param([System.Collections.IDictionary]$Config)
 
     $username = [string]$Config.username
@@ -1077,32 +1232,36 @@ function Invoke-WltLogin {
 
     if ([string]::IsNullOrWhiteSpace($username) -or [string]::IsNullOrEmpty($password)) {
         return [pscustomobject]@{
-            Success        = $false
-            AuthError      = $true
-            CampusBlocked  = $false
-            Message        = "配置文件中用户名或密码为空，请先运行 setup_account.bat 完成配置。"
+            Outcome            = "AuthError"
+            Success            = $false
+            AuthError          = $true
+            PendingPropagation = $false
+            CampusBlocked      = $false
+            Message            = "配置文件中用户名或密码为空，请先运行 setup_account.bat 完成配置。"
         }
     }
 
-    # 第一层防线：确认当前处于真实 USTC 校园网环境（防酒店/机场/公共 Wi-Fi/热点误发凭据）
     $campusCheck = Test-CampusNetworkEnvironment -Config $Config
     if (-not $campusCheck.IsCampus) {
         return [pscustomobject]@{
-            Success        = $false
-            AuthError      = $false
-            CampusBlocked  = $true
-            Message        = "安全拦截：$($campusCheck.Reason)，已禁止提交校园网凭据。"
+            Outcome            = "CampusBlocked"
+            Success            = $false
+            AuthError          = $false
+            PendingPropagation = $false
+            CampusBlocked      = $true
+            Message            = "安全拦截：$($campusCheck.Reason)，已禁止提交校园网凭据。"
         }
     }
 
-    # 第二、三层防线：目标 IP 白名单 + 登录页真实性与校内 IP 段校验
     $pageInfo = Get-WltCurrentIp -Config $Config
     if ($null -eq $pageInfo) {
         return [pscustomobject]@{
-            Success        = $false
-            AuthError      = $false
-            CampusBlocked  = $true
-            Message        = "未通过网络通登录页真实性校验或页面不可达，已禁止提交凭据。"
+            Outcome            = "CampusBlocked"
+            Success            = $false
+            AuthError          = $false
+            PendingPropagation = $false
+            CampusBlocked      = $true
+            Message            = "未通过网络通登录页特征校验或页面不可达，已禁止提交凭据。"
         }
     }
 
@@ -1113,7 +1272,6 @@ function Invoke-WltLogin {
     if ($Config.mode -eq "set") {
         $body = "cmd=set&url=URL$ipPart&name=$encUser&password=$encPass&type=$($Config.type)&exp=$($Config.exp)"
     } else {
-        # 默认 oneclick 模式：模拟在 http://wlt.ustc.edu.cn/cgi-bin/ip?cmd=disp 页面点击「一键上网」按钮
         $body = "cmd=login&url=URL$ipPart&name=$encUser&password=$encPass&set=$OneClickButtonEncoded"
     }
 
@@ -1121,62 +1279,106 @@ function Invoke-WltLogin {
         $res = Invoke-DirectHttp -Url $pageInfo.TargetUrl -Method "POST" -Body $body -TimeoutMs $Config.http_timeout_ms -PinnedIPv4 $pageInfo.PinnedIPv4 -HostHeader $pageInfo.HostHeader -ResponseEncoding $GbEncoding
     } catch {
         return [pscustomobject]@{
-            Success        = $false
-            AuthError      = $false
-            CampusBlocked  = $false
-            Message        = "提交登录请求失败: $($_.Exception.Message)"
+            Outcome            = "Failed"
+            Success            = $false
+            AuthError          = $false
+            PendingPropagation = $false
+            CampusBlocked      = $false
+            Message            = "提交登录请求失败: $($_.Exception.Message)"
         }
     }
 
     $msg = Extract-WltMessage -Html $res.Body
     $maskedIp = Format-MaskedIp -Ip $pageInfo.Ip
 
-    # 明确识别账号/密码错误，绝不被“已在线”覆盖，并触发长冷却防止高频请求
     if ($msg -match "密码错误|用户名不存在|输入的用户名为空|密码为空|账号已停用|欠费|无效用户|认证失败|密码不正确") {
         return [pscustomobject]@{
-            Success        = $false
-            AuthError      = $true
-            CampusBlocked  = $false
-            Message        = "网络通认证失败: $msg"
+            Outcome            = "AuthError"
+            Success            = $false
+            AuthError          = $true
+            PendingPropagation = $false
+            CampusBlocked      = $false
+            Message            = "网络通认证失败: $msg"
         }
     }
 
-    # 服务端明确返回成功提示时，仍确认一次外网连通性并准确回报
     if ($msg -match "网络设置成功|开通成功|已开通|succeed") {
         Start-Sleep -Milliseconds 800
-        $verifiedOnline = Test-InternetConnected -Config $Config
-        if ($verifiedOnline) {
+        if (Test-InternetConnected -Config $Config) {
             return [pscustomobject]@{
-                Success        = $true
-                AuthError      = $false
-                CampusBlocked  = $false
-                Message        = "一键上网成功（IP: $maskedIp，外网探测已确认连通）: $msg"
+                Outcome            = "ConfirmedOnline"
+                Success            = $true
+                AuthError          = $false
+                PendingPropagation = $false
+                CampusBlocked      = $false
+                Message            = "一键上网成功（IP: $maskedIp，外网探测已确认连通）: $msg"
             }
         }
         return [pscustomobject]@{
-            Success        = $true
-            AuthError      = $false
-            CampusBlocked  = $false
-            Message        = "网络通返回成功（IP: $maskedIp，外网生效中）: $msg"
+            Outcome            = "AcceptedPending"
+            Success            = $false
+            AuthError          = $false
+            PendingPropagation = $true
+            CampusBlocked      = $false
+            Message            = "网络通已受理登录（IP: $maskedIp，返回: $msg），但外网尚未确认连通，进入等待生效轮询（暂不重复提交凭据）。"
         }
     }
 
     Start-Sleep -Seconds 1
     if (Test-InternetConnected -Config $Config) {
         return [pscustomobject]@{
-            Success        = $true
-            AuthError      = $false
-            CampusBlocked  = $false
-            Message        = "一键上网后外网已恢复连通（IP: $maskedIp，返回: $msg）。"
+            Outcome            = "ConfirmedOnline"
+            Success            = $true
+            AuthError          = $false
+            PendingPropagation = $false
+            CampusBlocked      = $false
+            Message            = "提交登录请求后外网已确认连通（IP: $maskedIp，返回: $msg）。"
         }
     }
 
     return [pscustomobject]@{
-        Success        = $false
-        AuthError      = $false
-        CampusBlocked  = $false
-        Message        = "已提交一键上网请求（HTTP $($res.StatusCode)），但外网尚未连通。返回信息: $msg"
+        Outcome            = "Failed"
+        Success            = $false
+        AuthError          = $false
+        PendingPropagation = $false
+        CampusBlocked      = $false
+        Message            = "已提交一键上网请求（HTTP $($res.StatusCode)），但外网尚未连通。返回信息: $msg"
     }
+}
+
+function Wait-PendingConnectivity {
+    <#
+    .SYNOPSIS
+        在服务端返回 AcceptedPending 后，仅轮询外网连通状态而不重复提交凭据，避免生效窗口期内重复 POST。
+    #>
+    param([System.Collections.IDictionary]$Config)
+
+    $deadline = (Get-Date).AddSeconds($Config.pending_verify_seconds)
+    $pollSec = $Config.pending_verify_poll_seconds
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds $pollSec
+        if (Test-InternetConnected -Config $Config) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-AuthCooldownActive {
+    param(
+        [datetime]$CooldownUntilUtc,
+        [datetime]$NowUtc = (Get-Date).ToUniversalTime()
+    )
+    return ($CooldownUntilUtc -gt $NowUtc)
+}
+
+function Get-RemainingAuthCooldownSeconds {
+    param(
+        [datetime]$CooldownUntilUtc,
+        [datetime]$NowUtc = (Get-Date).ToUniversalTime()
+    )
+    if ($CooldownUntilUtc -le $NowUtc) { return 0 }
+    return [int][Math]::Ceiling(($CooldownUntilUtc - $NowUtc).TotalSeconds)
 }
 
 function Start-InteractiveConfigure {
@@ -1184,9 +1386,9 @@ function Start-InteractiveConfigure {
     Write-Host "   USTC 校园网 (wlt.ustc.edu.cn) 自动登录配置" -ForegroundColor Cyan
     Write-Host "==============================================" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "[安全提示] USTC 网络通服务器目前仅开放 HTTP(80) 端口，不支持 HTTPS。" -ForegroundColor Yellow
-    Write-Host "  - 本脚本使用 Windows DPAPI 在本地加密保存密码，并设置了严格的校园网环境与目标校验。" -ForegroundColor Yellow
-    Write-Host "  - 但登录瞬间凭据在局域网链路仍为明文 HTTP，请仅在可信的校园网环境中使用。" -ForegroundColor Yellow
+    Write-Host "[安全提示] 实测当前 wlt.ustc.edu.cn 仅开放 HTTP(80)，TCP 443 超时不可达。" -ForegroundColor Yellow
+    Write-Host "  - 本脚本使用 Windows DPAPI 在本地加密保存密码，并设置了目标 IP 固定与页面特征校验。" -ForegroundColor Yellow
+    Write-Host "  - 但登录瞬间凭据在局域网链路仍为明文 HTTP，不等价于 HTTPS；建议额外绑定网关或仅在可信校园网使用。" -ForegroundColor Yellow
     Write-Host ""
 
     $cfg = Load-Config -Path $ConfigPath
@@ -1224,16 +1426,35 @@ function Start-InteractiveConfigure {
         }
     }
 
+    $curGws = @(Get-CurrentDefaultGateways)
+    if ($curGws.Count -gt 0) {
+        $gwHint = $curGws[0]
+        $bindGw = Read-Host "是否将当前默认网关 ($gwHint) 写入 allowed_gateway_ips 以降低非校园网误发风险？(y/N)"
+        if ($bindGw -match '^(?i)y(es)?$') {
+            if (@($cfg.allowed_gateway_ips) -notcontains $gwHint) {
+                $cfg.allowed_gateway_ips = @($cfg.allowed_gateway_ips) + @($gwHint)
+            }
+        }
+    }
+
     $cfg = Normalize-Config -Config $cfg
     Set-LogRedactionSecrets -Secrets @([string]$cfg.username, [string]$cfg.password_encrypted)
     Save-Config -Config $cfg -Path $ConfigPath
     Write-Host ""
-    Write-Log "配置已原子保存至 $ConfigPath（密码已使用 Windows DPAPI 加密，已收紧文件权限）。" -Level "OK" -MaxLogSizeKB $cfg.max_log_size_kb
+    Write-Log "配置已原子保存至 $ConfigPath（密码已使用 Windows DPAPI 加密，已收紧 DACL 文件权限）。" -Level "OK" -MaxLogSizeKB $cfg.max_log_size_kb
 
     Write-Host ""
     Write-Log "正在测试一键上网登录..." -Level "INFO" -MaxLogSizeKB $cfg.max_log_size_kb
     $result = Invoke-WltLogin -Config $cfg
-    if ($result.Success) {
+    if ($result.Outcome -eq "AcceptedPending") {
+        Write-Log $result.Message -Level "WARN" -MaxLogSizeKB $cfg.max_log_size_kb
+        if (Wait-PendingConnectivity -Config $cfg) {
+            Write-Log "等待生效轮询确认：外网已连通。" -Level "OK" -MaxLogSizeKB $cfg.max_log_size_kb
+            return
+        }
+        Write-Log "等待生效超时：外网仍未连通。" -Level "ERROR" -MaxLogSizeKB $cfg.max_log_size_kb
+        exit 1
+    } elseif ($result.Success) {
         Write-Log $result.Message -Level "OK" -MaxLogSizeKB $cfg.max_log_size_kb
     } else {
         Write-Log $result.Message -Level "ERROR" -MaxLogSizeKB $cfg.max_log_size_kb
@@ -1269,7 +1490,6 @@ function Test-CommandLineMatchesThisDaemon {
 }
 
 function Get-DaemonProcesses {
-    # 严禁使用 return ,$list（否则调用方 @(Get-DaemonProcesses) 会产生嵌套数组导致 0/2 进程时 Count 恒为 1）
     $matches = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {
         $_.ProcessId -ne $PID -and (Test-CommandLineMatchesThisDaemon -CommandLine $_.CommandLine -TargetScriptPath $CanonicalScriptPath)
     })
@@ -1277,28 +1497,143 @@ function Get-DaemonProcesses {
 }
 
 function Write-DaemonPidFile {
+    param(
+        [string]$Path = $PidFilePath,
+        [int]$ProcessId = $PID,
+        [string]$Version = $ScriptVersion,
+        [string]$ScriptSha256 = $RunningScriptSha256,
+        [string]$ScriptPathValue = $CanonicalScriptPath
+    )
     try {
+        $procStartUtc = ""
+        try {
+            $procStartUtc = (Get-Process -Id $ProcessId -ErrorAction Stop).StartTime.ToUniversalTime().ToString("o")
+        } catch {
+            $procStartUtc = (Get-Date).ToUniversalTime().ToString("o")
+        }
         $meta = [ordered]@{
-            pid         = $PID
-            script_path = $CanonicalScriptPath
-            started_at  = (Get-Date).ToString("o")
+            pid                    = $ProcessId
+            version                = $Version
+            script_sha256          = $ScriptSha256
+            script_path            = $ScriptPathValue
+            started_at_utc         = (Get-Date).ToUniversalTime().ToString("o")
+            process_start_time_utc = $procStartUtc
         }
         $json = $meta | ConvertTo-Json -Depth 3
-        [System.IO.File]::WriteAllText($PidFilePath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        $tmpPath = "$Path.$ProcessId.tmp"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tmpPath, $json, $utf8NoBom)
+        if (Test-Path $Path) {
+            [System.IO.File]::Replace($tmpPath, $Path, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmpPath, $Path)
+        }
     } catch {
+    }
+}
+
+function Read-DaemonPidFile {
+    param([string]$Path = $PidFilePath)
+    if (-not (Test-Path $Path)) { return $null }
+    try {
+        return (Get-Content -Path $Path -Raw -Encoding UTF8 | ConvertFrom-Json)
+    } catch {
+        return $null
     }
 }
 
 function Remove-DaemonPidFile {
     try {
-        if (Test-Path $PidFilePath) {
-            $raw = Get-Content -Path $PidFilePath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($null -eq $raw -or $raw.pid -eq $PID) {
-                Remove-Item -Path $PidFilePath -Force -ErrorAction SilentlyContinue
-            }
+        $raw = Read-DaemonPidFile -Path $PidFilePath
+        if ($null -eq $raw -or $raw.pid -eq $PID) {
+            Remove-Item -Path $PidFilePath -Force -ErrorAction SilentlyContinue
         }
     } catch {
         Remove-Item -Path $PidFilePath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-DaemonRuntimeStatus {
+    param(
+        [object[]]$RunningProcs = $null,
+        [string]$DiskScriptPath = $CanonicalScriptPath,
+        [string]$PidMetaPath = $PidFilePath
+    )
+    if ($null -eq $RunningProcs) {
+        $RunningProcs = @(Get-DaemonProcesses)
+    } else {
+        $RunningProcs = @($RunningProcs)
+    }
+
+    $diskSha = Get-FileSha256Hex -FilePath $DiskScriptPath -Length 12
+    $diskMtime = if (Test-Path $DiskScriptPath) { (Get-Item $DiskScriptPath).LastWriteTime } else { [datetime]::MinValue }
+    $pidMeta = Read-DaemonPidFile -Path $PidMetaPath
+
+    if ($RunningProcs.Count -eq 0) {
+        return [pscustomobject]@{
+            IsRunning      = $false
+            Pids           = @()
+            StartedAt      = $null
+            RunningVersion = $null
+            RunningSha256  = $null
+            DiskVersion    = $ScriptVersion
+            DiskSha256     = $diskSha
+            DiskMtime      = $diskMtime
+            IsUpToDate     = $false
+            Reason         = "未运行"
+        }
+    }
+
+    $pids = @($RunningProcs | ForEach-Object { [int]$_.ProcessId })
+    $primaryProc = $RunningProcs[0]
+    $procCreated = $primaryProc.CreationDate
+
+    $runningVer = "unknown(旧版/无版本元数据)"
+    $runningSha = "unknown"
+    $metaMatched = $false
+
+    if ($null -ne $pidMeta -and ($pids -contains [int]$pidMeta.pid)) {
+        $timeMatch = $true
+        if ($null -ne $procCreated -and -not [string]::IsNullOrWhiteSpace([string]$pidMeta.process_start_time_utc)) {
+            try {
+                $metaUtc = [datetime]::Parse([string]$pidMeta.process_start_time_utc).ToUniversalTime()
+                $procUtc = ([datetime]$procCreated).ToUniversalTime()
+                if ([Math]::Abs(($metaUtc - $procUtc).TotalSeconds) -gt 10) {
+                    $timeMatch = $false
+                }
+            } catch {
+                $timeMatch = $false
+            }
+        }
+        if ($timeMatch) {
+            $metaMatched = $true
+            $runningVer = [string](Get-ObjProp -Obj $pidMeta -Name "version" -Default "unknown")
+            $runningSha = [string](Get-ObjProp -Obj $pidMeta -Name "script_sha256" -Default "unknown")
+        }
+    }
+
+    $isUpToDate = ($metaMatched -and ($runningSha -ne "unknown") -and ($diskSha -ne "unknown") -and ($runningSha -eq $diskSha) -and ($RunningProcs.Count -eq 1))
+    $reason = if ($RunningProcs.Count -gt 1) {
+        "检测到多个后台实例同时运行"
+    } elseif (-not $metaMatched) {
+        "进程缺少匹配的版本元数据（很可能仍在运行旧版脚本）"
+    } elseif ($runningSha -ne $diskSha) {
+        "运行中脚本哈希 ($runningSha) 与磁盘最新脚本哈希 ($diskSha) 不一致"
+    } else {
+        "运行版本与磁盘一致"
+    }
+
+    return [pscustomobject]@{
+        IsRunning      = $true
+        Pids           = $pids
+        StartedAt      = $procCreated
+        RunningVersion = $runningVer
+        RunningSha256  = $runningSha
+        DiskVersion    = $ScriptVersion
+        DiskSha256     = $diskSha
+        DiskMtime      = $diskMtime
+        IsUpToDate     = $isUpToDate
+        Reason         = $reason
     }
 }
 
@@ -1318,14 +1653,14 @@ function Stop-DaemonProcesses {
 function Start-BackgroundDaemon {
     $vbsPath = Join-Path $ScriptDir "start_background.vbs"
     Start-Process -FilePath "wscript.exe" -ArgumentList "`"$vbsPath`"" -WorkingDirectory $ScriptDir
-    for ($i = 0; $i -lt 16; $i++) {
+    for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
-        $procs = @(Get-DaemonProcesses)
-        if ($procs.Count -gt 0) {
-            return $procs
+        $st = Get-DaemonRuntimeStatus
+        if ($st.IsRunning -and $st.IsUpToDate) {
+            return @(Get-DaemonProcesses)
         }
     }
-    return @()
+    return @(Get-DaemonProcesses)
 }
 
 function Invoke-InstallAutostart {
@@ -1352,14 +1687,17 @@ function Invoke-InstallAutostart {
         try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ws) } catch {}
     }
 
-    Write-Host "正在启动后台断网自动登录服务..." -ForegroundColor Cyan
+    Write-Host "正在重启后台断网自动登录服务并校验新版本加载..." -ForegroundColor Cyan
     Stop-DaemonProcesses
     $procs = @(Start-BackgroundDaemon)
-    if ($procs.Count -gt 0) {
-        $pids = ($procs | ForEach-Object { $_.ProcessId }) -join ", "
-        Write-Host "安装成功！后台服务已运行（PID: $pids），且已添加到登录自启。" -ForegroundColor Green
+    $st = Get-DaemonRuntimeStatus -RunningProcs $procs
+    if ($st.IsRunning -and $st.IsUpToDate) {
+        Write-Host "安装成功！新版后台服务已运行（PID: $($st.Pids -join ', ')，版本: $($st.RunningVersion)，SHA256: $($st.RunningSha256)），且已添加到登录自启。" -ForegroundColor Green
         Write-Host "自启快捷方式: $lnkPath" -ForegroundColor Gray
         Write-Host "日志文件: $LogPath" -ForegroundColor Gray
+    } elseif ($st.IsRunning) {
+        Write-Host "警告：检测到后台进程（PID: $($st.Pids -join ', ')），但版本一致性校验未通过：$($st.Reason)" -ForegroundColor Yellow
+        exit 1
     } else {
         Write-Host "警告：未能检测到后台服务进程，请查看 $LogPath。" -ForegroundColor Red
         exit 1
@@ -1395,15 +1733,15 @@ function Get-LocalNetworkFingerprint {
 }
 
 function Wait-Interruptible {
-    <#
-    .SYNOPSIS
-        可感知睡眠唤醒与网卡 IP 切换的分段休眠函数，避免休眠后或网络切换后长时间卡在退避等待中。
-    #>
     param(
         [int]$Seconds,
-        [string]$BaselineFingerprint
+        [string]$BaselineFingerprint,
+        [string]$WatchConfigPath = "",
+        [datetime]$BaselineConfigWriteUtc = [datetime]::MinValue
     )
-    if ($Seconds -le 0) { return $false }
+    if ($Seconds -le 0) {
+        return [pscustomobject]@{ Interrupted = $false; Reason = "" }
+    }
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         $remainingMs = [int]([Math]::Min(2000, ($deadline - (Get-Date)).TotalMilliseconds))
@@ -1411,34 +1749,50 @@ function Wait-Interruptible {
         $before = Get-Date
         Start-Sleep -Milliseconds $remainingMs
         $elapsedSec = ((Get-Date) - $before).TotalSeconds
-        # 检测到系统睡眠唤醒（单次 2s 休眠实际耗时超过 10s）
-        if ($elapsedSec -gt 10) {
-            return $true
+
+        if (-not [string]::IsNullOrWhiteSpace($WatchConfigPath) -and (Test-Path $WatchConfigPath)) {
+            try {
+                $curUtc = (Get-Item $WatchConfigPath).LastWriteTimeUtc
+                if ($curUtc -ne $BaselineConfigWriteUtc) {
+                    return [pscustomobject]@{ Interrupted = $true; Reason = "ConfigChanged" }
+                }
+            } catch {
+            }
         }
-        # 检测到本地网卡 IPv4 状态发生变化（如 Wi-Fi 切换/重连）
+        if ($elapsedSec -gt 10) {
+            return [pscustomobject]@{ Interrupted = $true; Reason = "WakeFromSleep" }
+        }
         $nowFp = Get-LocalNetworkFingerprint
         if ($nowFp -ne $BaselineFingerprint) {
-            return $true
+            return [pscustomobject]@{ Interrupted = $true; Reason = "NetworkChanged" }
         }
     }
-    return $false
+    return [pscustomobject]@{ Interrupted = $false; Reason = "" }
 }
 
 function Show-Status {
     Write-Host "=== 后台服务运行状态 ===" -ForegroundColor Cyan
-    $procs = @(Get-DaemonProcesses)
-    if ($procs.Count -gt 0) {
-        $pids = ($procs | ForEach-Object { $_.ProcessId }) -join ", "
-        Write-Host "运行中（PID: $pids）" -ForegroundColor Green
+    $st = Get-DaemonRuntimeStatus
+    if ($st.IsRunning) {
+        $startStr = if ($null -ne $st.StartedAt) { ([datetime]$st.StartedAt).ToString("yyyy-MM-dd HH:mm:ss") } else { "unknown" }
+        Write-Host "运行中（PID: $($st.Pids -join ', ')，启动时间: $startStr）" -ForegroundColor Green
+        Write-Host "运行版本: $($st.RunningVersion) (SHA256: $($st.RunningSha256))" -ForegroundColor Gray
+        Write-Host "磁盘版本: $($st.DiskVersion) (SHA256: $($st.DiskSha256)，修改时间: $($st.DiskMtime.ToString('yyyy-MM-dd HH:mm:ss')))" -ForegroundColor Gray
+        if ($st.IsUpToDate) {
+            Write-Host "版本一致性: 一致（已加载磁盘最新版）" -ForegroundColor Green
+        } else {
+            Write-Host "[警告] 版本一致性: 不一致 - $($st.Reason)！请双击 install_autostart.bat 重启后台服务。" -ForegroundColor Red
+        }
     } else {
         Write-Host "未运行（请双击 start_background.vbs 或 install_autostart.bat 启动）" -ForegroundColor Red
+        Write-Host "磁盘版本: $($st.DiskVersion) (SHA256: $($st.DiskSha256))" -ForegroundColor Gray
     }
 
     $lnkPath = Join-Path ([Environment]::GetFolderPath("Startup")) "USTC_WLT_AutoLogin.lnk"
     Write-Host ("开机自启状态: " + $(if (Test-Path $lnkPath) { "已开启" } else { "未开启" })) -ForegroundColor Gray
 
     Write-Host ""
-    Write-Host "=== 当前联网与校园网环境检测 ===" -ForegroundColor Cyan
+    Write-Host "=== 当前联网与环境辅助检测 ===" -ForegroundColor Cyan
     $cfg = $null
     try {
         $cfg = Load-Config -Path $ConfigPath
@@ -1452,14 +1806,14 @@ function Show-Status {
     Write-Host ("外网连通状态: " + $(if ($online) { "在线" } else { "已断开" })) -ForegroundColor $(if ($online) { "Green" } else { "Yellow" })
 
     $campus = Test-CampusNetworkEnvironment -Config $cfg
-    Write-Host ("校园网环境校验: " + $(if ($campus.IsCampus) { "通过 - $($campus.Reason)" } else { "未通过 - $($campus.Reason)" })) -ForegroundColor $(if ($campus.IsCampus) { "Green" } else { "Yellow" })
+    Write-Host ("环境辅助校验: " + $(if ($campus.IsCampus) { "通过 - $($campus.Reason)" } else { "未通过 - $($campus.Reason)" })) -ForegroundColor $(if ($campus.IsCampus) { "Green" } else { "Yellow" })
 
     if ($campus.IsCampus) {
         $page = Get-WltCurrentIp -Config $cfg
         if ($null -ne $page) {
             Write-Host "网络通登录页校验通过: $($page.TargetUrl)?cmd=disp | 当前 IP: $(Format-MaskedIp $page.Ip)" -ForegroundColor Gray
         } else {
-            Write-Host "网络通登录页不可达或未通过真实性校验" -ForegroundColor Yellow
+            Write-Host "网络通登录页不可达或未通过特征校验" -ForegroundColor Yellow
         }
     }
 
@@ -1470,6 +1824,88 @@ function Show-Status {
     } else {
         Write-Host "暂无日志文件" -ForegroundColor Gray
     }
+}
+
+function Invoke-DaemonStep {
+    <#
+    .SYNOPSIS
+        执行单轮守护状态机决策，返回更新后的状态与下次等待秒数（便于单元测试冷却、退避与待生效状态）。
+    #>
+    param(
+        [System.Collections.IDictionary]$Config,
+        [hashtable]$State,
+        [scriptblock]$CheckOnlineFn = { param($c) Test-InternetConnected -Config $c },
+        [scriptblock]$LoginFn = { param($c) Invoke-WltLogin -Config $c },
+        [scriptblock]$PendingWaitFn = { param($c) Wait-PendingConnectivity -Config $c },
+        [datetime]$NowUtc = (Get-Date).ToUniversalTime()
+    )
+
+    $online = [bool](& $CheckOnlineFn $Config)
+    if ($State.FirstCheck) {
+        Write-Log ("初始联网状态检测: " + $(if ($online) { "外网在线" } else { "外网已断开，将执行环境校验并尝试登录" })) -Level $(if ($online) { "OK" } else { "WARN" }) -MaxLogSizeKB $Config.max_log_size_kb
+        $State.FirstCheck = $false
+    }
+
+    if ($online) {
+        if ($State.WasOffline) {
+            Write-Log "外网连接已恢复正常。" -Level "OK" -MaxLogSizeKB $Config.max_log_size_kb
+            $State.WasOffline = $false
+        }
+        $State.ConsecutiveFailures = 0
+        $State.AuthCooldownUntilUtc = [datetime]::MinValue
+        return [pscustomobject]@{ SleepSeconds = $Config.check_interval_seconds; Action = "Online" }
+    }
+
+    if (-not $State.WasOffline) {
+        Write-Log "检测到外网已断开，准备校验环境并执行[一键上网]..." -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+        $State.WasOffline = $true
+    }
+
+    # 认证错误冷却期间禁止因网络抖动提前重发凭据
+    if (Test-AuthCooldownActive -CooldownUntilUtc $State.AuthCooldownUntilUtc -NowUtc $NowUtc) {
+        $rem = Get-RemainingAuthCooldownSeconds -CooldownUntilUtc $State.AuthCooldownUntilUtc -NowUtc $NowUtc
+        Write-Log "仍处于认证错误冷却期（剩余 ${rem} 秒），本次跳过凭据提交（修改 config.json 或外网自行恢复将解除冷却）。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+        return [pscustomobject]@{ SleepSeconds = $rem; Action = "AuthCooldownSkip" }
+    }
+
+    $res = & $LoginFn $Config
+    if ($res.Outcome -eq "ConfirmedOnline" -or $res.Success) {
+        Write-Log $res.Message -Level "OK" -MaxLogSizeKB $Config.max_log_size_kb
+        $State.WasOffline = $false
+        $State.ConsecutiveFailures = 0
+        $State.AuthCooldownUntilUtc = [datetime]::MinValue
+        return [pscustomobject]@{ SleepSeconds = $Config.check_interval_seconds; Action = "ConfirmedOnline" }
+    }
+
+    if ($res.Outcome -eq "AcceptedPending" -or $res.PendingPropagation) {
+        Write-Log $res.Message -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+        $recovered = [bool](& $PendingWaitFn $Config)
+        if ($recovered) {
+            Write-Log "等待生效轮询确认：外网已恢复连通。" -Level "OK" -MaxLogSizeKB $Config.max_log_size_kb
+            $State.WasOffline = $false
+            $State.ConsecutiveFailures = 0
+            $State.AuthCooldownUntilUtc = [datetime]::MinValue
+            return [pscustomobject]@{ SleepSeconds = $Config.check_interval_seconds; Action = "PendingRecovered" }
+        }
+        $State.ConsecutiveFailures++
+        $expFactor = [Math]::Pow(2, [Math]::Min(6, $State.ConsecutiveFailures - 1))
+        $backoff = [int][Math]::Min($Config.max_retry_interval_seconds, ($Config.retry_interval_seconds * $expFactor))
+        Write-Log "网络通受理后等待 $($Config.pending_verify_seconds) 秒外网仍未连通，将在 ${backoff} 秒后重试（连续失败第 $($State.ConsecutiveFailures) 次）。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+        return [pscustomobject]@{ SleepSeconds = $backoff; Action = "PendingTimeout" }
+    }
+
+    if ($res.Outcome -eq "AuthError" -or $res.AuthError) {
+        $State.ConsecutiveFailures++
+        $State.AuthCooldownUntilUtc = $NowUtc.AddSeconds($Config.auth_error_cooldown_seconds)
+        Write-Log "$($res.Message) 将进入 $($Config.auth_error_cooldown_seconds) 秒认证冷却期。" -Level "ERROR" -MaxLogSizeKB $Config.max_log_size_kb
+        return [pscustomobject]@{ SleepSeconds = $Config.auth_error_cooldown_seconds; Action = "AuthError" }
+    }
+
+    $State.ConsecutiveFailures++
+    $expFactor = [Math]::Pow(2, [Math]::Min(6, $State.ConsecutiveFailures - 1))
+    $backoff = [int][Math]::Min($Config.max_retry_interval_seconds, ($Config.retry_interval_seconds * $expFactor))
+    Write-Log "$($res.Message) 将在 ${backoff} 秒后重试（连续失败第 $($State.ConsecutiveFailures) 次）。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+    return [pscustomobject]@{ SleepSeconds = $backoff; Action = $res.Outcome }
 }
 
 # ==================== 主入口 ====================
@@ -1492,14 +1928,14 @@ if ($Status) {
 if ($Configure) {
     Start-InteractiveConfigure
     Write-Host ""
-    Write-Host "正在启动后台断网自动登录服务..." -ForegroundColor Cyan
+    Write-Host "正在重启后台断网自动登录服务..." -ForegroundColor Cyan
     Stop-DaemonProcesses
     $procs = @(Start-BackgroundDaemon)
-    if ($procs.Count -gt 0) {
-        $pids = ($procs | ForEach-Object { $_.ProcessId }) -join ", "
-        Write-Host "后台监控服务已运行（PID: $pids），断网后将自动一键上网。" -ForegroundColor Green
+    $st = Get-DaemonRuntimeStatus -RunningProcs $procs
+    if ($st.IsRunning -and $st.IsUpToDate) {
+        Write-Host "后台监控服务已运行（PID: $($st.Pids -join ', ')，版本: $($st.RunningVersion)，SHA256: $($st.RunningSha256)），断网后将自动一键上网。" -ForegroundColor Green
     } else {
-        Write-Host "警告：未能检测到后台服务进程，请查看 $LogPath。" -ForegroundColor Yellow
+        Write-Host "警告：未能确认新版后台服务运行状态（$($st.Reason)），请查看 $LogPath。" -ForegroundColor Yellow
     }
     Write-Host "如需开机自动启动，请再双击运行 install_autostart.bat。" -ForegroundColor Gray
     exit 0
@@ -1529,23 +1965,32 @@ if ($null -eq $Config) {
 if ($CheckOnly) {
     $online = Test-InternetConnected -Config $Config
     $campus = Test-CampusNetworkEnvironment -Config $Config
+    Write-Log ("脚本版本: $ScriptVersion (SHA256: $RunningScriptSha256)") -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
     Write-Log ("外网连通状态: " + $(if ($online) { "在线" } else { "已断开" })) -Level $(if ($online) { "OK" } else { "WARN" }) -MaxLogSizeKB $Config.max_log_size_kb
-    Write-Log ("校园网环境校验: " + $(if ($campus.IsCampus) { "通过 - $($campus.Reason)" } else { "未通过 - $($campus.Reason)" })) -Level $(if ($campus.IsCampus) { "OK" } else { "WARN" }) -MaxLogSizeKB $Config.max_log_size_kb
+    Write-Log ("环境辅助校验: " + $(if ($campus.IsCampus) { "通过 - $($campus.Reason)" } else { "未通过 - $($campus.Reason)" })) -Level $(if ($campus.IsCampus) { "OK" } else { "WARN" }) -MaxLogSizeKB $Config.max_log_size_kb
     if ($campus.IsCampus) {
         $page = Get-WltCurrentIp -Config $Config
         if ($null -ne $page) {
             Write-Log "网络通登录页校验通过: $($page.TargetUrl)?cmd=disp | 当前 IP: $(Format-MaskedIp $page.Ip)" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
         } else {
-            Write-Log "网络通登录页不可达或未通过真实性校验。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+            Write-Log "网络通登录页不可达或未通过特征校验。" -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
         }
     }
     exit $(if ($online) { 0 } else { 2 })
 }
 
 if ($Once) {
-    Write-Log "执行单次一键上网登录..." -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+    Write-Log "执行单次一键上网登录（版本: $ScriptVersion, SHA256: $RunningScriptSha256）..." -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
     $res = Invoke-WltLogin -Config $Config
-    if ($res.Success) {
+    if ($res.Outcome -eq "AcceptedPending") {
+        Write-Log $res.Message -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
+        if (Wait-PendingConnectivity -Config $Config) {
+            Write-Log "等待生效轮询确认：外网已连通。" -Level "OK" -MaxLogSizeKB $Config.max_log_size_kb
+            exit 0
+        }
+        Write-Log "等待生效超时：外网仍未连通。" -Level "ERROR" -MaxLogSizeKB $Config.max_log_size_kb
+        exit 1
+    } elseif ($res.Success) {
         Write-Log $res.Message -Level "OK" -MaxLogSizeKB $Config.max_log_size_kb
         exit 0
     } else {
@@ -1554,7 +1999,6 @@ if ($Once) {
     }
 }
 
-# 后台常驻模式：按脚本规范路径隔离的单实例 Mutex，支持从异常终止遗留的 AbandonedMutex 安全恢复
 $mutex = New-Object System.Threading.Mutex($false, $DaemonMutexName)
 $hasMutexHandle = $false
 try {
@@ -1571,11 +2015,14 @@ try {
     }
 
     Write-DaemonPidFile
-    Write-Log "USTC 校园网断网自动登录服务已启动（PID: $PID，模式: $($Config.mode)，检测间隔: $($Config.check_interval_seconds)s，退避上限: $($Config.max_retry_interval_seconds)s）。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+    Write-Log "USTC 校园网断网自动登录服务已启动（版本: $ScriptVersion，SHA256: $RunningScriptSha256，PID: $PID，模式: $($Config.mode)，检测间隔: $($Config.check_interval_seconds)s，退避上限: $($Config.max_retry_interval_seconds)s）。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
 
-    $wasOffline = $false
-    $firstCheck = $true
-    $consecutiveFailures = 0
+    $daemonState = @{
+        WasOffline           = $false
+        FirstCheck           = $true
+        ConsecutiveFailures  = 0
+        AuthCooldownUntilUtc = [datetime]::MinValue
+    }
     $lastConfigWriteUtc = if (Test-Path $ConfigPath) { (Get-Item $ConfigPath).LastWriteTimeUtc } else { [datetime]::MinValue }
 
     while ($true) {
@@ -1583,7 +2030,6 @@ try {
         $sleepSeconds = $Config.check_interval_seconds
 
         try {
-            # 检测配置文件变更并热加载
             if (Test-Path $ConfigPath) {
                 $curWriteUtc = (Get-Item $ConfigPath).LastWriteTimeUtc
                 if ($curWriteUtc -ne $lastConfigWriteUtc) {
@@ -1591,60 +2037,33 @@ try {
                     if ($null -ne $reloaded) {
                         $Config = $reloaded
                         $lastConfigWriteUtc = $curWriteUtc
-                        $consecutiveFailures = 0
-                        Write-Log "检测到配置文件更新，已热加载新配置（检测间隔: $($Config.check_interval_seconds)s）。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+                        $daemonState.ConsecutiveFailures = 0
+                        $daemonState.AuthCooldownUntilUtc = [datetime]::MinValue
+                        Write-Log "检测到配置文件更新，已热加载新配置并解除认证冷却（检测间隔: $($Config.check_interval_seconds)s）。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
                     }
                 }
             }
 
-            $online = Test-InternetConnected -Config $Config
-            if ($firstCheck) {
-                Write-Log ("初始联网状态检测: " + $(if ($online) { "外网在线" } else { "外网已断开，将立即校验校园网环境并尝试登录" })) -Level $(if ($online) { "OK" } else { "WARN" }) -MaxLogSizeKB $Config.max_log_size_kb
-                $firstCheck = $false
-            }
-
-            if ($online) {
-                if ($wasOffline) {
-                    Write-Log "外网连接已恢复正常。" -Level "OK" -MaxLogSizeKB $Config.max_log_size_kb
-                    $wasOffline = $false
-                }
-                $consecutiveFailures = 0
-                $sleepSeconds = $Config.check_interval_seconds
-            } else {
-                if (-not $wasOffline) {
-                    Write-Log "检测到外网已断开，正在校验校园网环境并准备[一键上网]..." -Level "WARN" -MaxLogSizeKB $Config.max_log_size_kb
-                    $wasOffline = $true
-                }
-
-                $res = Invoke-WltLogin -Config $Config
-                if ($res.Success) {
-                    Write-Log $res.Message -Level "OK" -MaxLogSizeKB $Config.max_log_size_kb
-                    $wasOffline = $false
-                    $consecutiveFailures = 0
-                    $sleepSeconds = $Config.check_interval_seconds
-                } elseif ($res.AuthError) {
-                    $consecutiveFailures++
-                    Write-Log "$($res.Message) 将在 $($Config.auth_error_cooldown_seconds) 秒后重试。" -Level "ERROR" -MaxLogSizeKB $Config.max_log_size_kb
-                    $sleepSeconds = $Config.auth_error_cooldown_seconds
-                } else {
-                    $consecutiveFailures++
-                    $expFactor = [Math]::Pow(2, [Math]::Min(6, $consecutiveFailures - 1))
-                    $sleepSeconds = [int][Math]::Min($Config.max_retry_interval_seconds, ($Config.retry_interval_seconds * $expFactor))
-                    $lvl = if ($res.CampusBlocked) { "WARN" } else { "WARN" }
-                    Write-Log "$($res.Message) 将在 ${sleepSeconds} 秒后重试（连续失败第 ${consecutiveFailures} 次）。" -Level $lvl -MaxLogSizeKB $Config.max_log_size_kb
-                }
-            }
+            $stepResult = Invoke-DaemonStep -Config $Config -State $daemonState
+            $sleepSeconds = $stepResult.SleepSeconds
         } catch {
-            $consecutiveFailures++
-            $expFactor = [Math]::Pow(2, [Math]::Min(6, $consecutiveFailures - 1))
+            $daemonState.ConsecutiveFailures++
+            $expFactor = [Math]::Pow(2, [Math]::Min(6, $daemonState.ConsecutiveFailures - 1))
             $sleepSeconds = [int][Math]::Min($Config.max_retry_interval_seconds, ($Config.retry_interval_seconds * $expFactor))
             Write-Log "监控循环发生异常: $($_.Exception.Message)，将在 ${sleepSeconds} 秒后继续。" -Level "ERROR" -MaxLogSizeKB $Config.max_log_size_kb
         }
 
-        $interrupted = Wait-Interruptible -Seconds $sleepSeconds -BaselineFingerprint $netFp
-        if ($interrupted) {
-            $consecutiveFailures = 0
-            Write-Log "检测到网络环境变化或系统从休眠唤醒，立即重新检测联网状态。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+        $waitRes = Wait-Interruptible -Seconds $sleepSeconds -BaselineFingerprint $netFp -WatchConfigPath $ConfigPath -BaselineConfigWriteUtc $lastConfigWriteUtc
+        if ($waitRes.Interrupted) {
+            if ($waitRes.Reason -eq "ConfigChanged") {
+                Write-Log "检测到配置文件变更，立即重新加载配置。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+            } else {
+                # 网络变化或睡眠唤醒时不重置 AuthCooldownUntilUtc，防止认证错误冷却被网络抖动绕过
+                if (-not (Test-AuthCooldownActive -CooldownUntilUtc $daemonState.AuthCooldownUntilUtc)) {
+                    $daemonState.ConsecutiveFailures = 0
+                }
+                Write-Log "检测到网络环境变化或系统从休眠唤醒（$($waitRes.Reason)），立即重新检测联网状态。" -Level "INFO" -MaxLogSizeKB $Config.max_log_size_kb
+            }
         }
     }
 } finally {

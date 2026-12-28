@@ -34,8 +34,8 @@
       "port": 443
     },
     {
-      "host": "mirrors.ustc.edu.cn",
-      "fallback_ip": "202.38.95.110",
+      "host": "netfee.ustc.edu.cn",
+      "fallback_ip": "202.38.64.246",
       "port": 443
     }
   ],
@@ -44,6 +44,8 @@
   "check_interval_seconds": 15,
   "retry_interval_seconds": 5,
   "max_retry_interval_seconds": 120,
+  "pending_verify_seconds": 10,
+  "pending_verify_poll_seconds": 2,
   "auth_error_cooldown_seconds": 300,
   "http_timeout_ms": 2500,
   "max_log_size_kb": 512,
