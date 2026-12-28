@@ -7,8 +7,43 @@
   "exp": 0,
   "wlt_url": "http://wlt.ustc.edu.cn/cgi-bin/ip",
   "wlt_fallback_url": "http://202.38.64.59/cgi-bin/ip",
+  "allowed_wlt_hosts": [
+    "wlt.ustc.edu.cn"
+  ],
+  "allowed_wlt_ips": [
+    "202.38.64.59"
+  ],
+  "allowed_client_cidrs": [
+    "202.38.64.0/19",
+    "114.214.160.0/19",
+    "114.214.192.0/18",
+    "210.45.64.0/20",
+    "210.45.112.0/20",
+    "222.195.64.0/19",
+    "211.86.144.0/20",
+    "202.141.160.0/20",
+    "202.141.176.0/20",
+    "121.255.0.0/16",
+    "210.72.22.0/24"
+  ],
+  "require_campus_anchor": true,
+  "campus_tls_anchors": [
+    {
+      "host": "zczx.ustc.edu.cn",
+      "fallback_ip": "202.38.64.246",
+      "port": 443
+    },
+    {
+      "host": "mirrors.ustc.edu.cn",
+      "fallback_ip": "202.38.95.110",
+      "port": 443
+    }
+  ],
+  "allowed_gateway_ips": [],
+  "allowed_wifi_ssids": [],
   "check_interval_seconds": 15,
   "retry_interval_seconds": 5,
+  "max_retry_interval_seconds": 120,
   "auth_error_cooldown_seconds": 300,
   "http_timeout_ms": 2500,
   "max_log_size_kb": 512,
@@ -24,7 +59,7 @@
     {
       "url": "http://www.msftconnecttest.com/connecttest.txt",
       "expected_status": 200,
-      "expected_contains": "Microsoft Connect Test"
+      "expected_exact": "Microsoft Connect Test"
     }
   ]
 }
