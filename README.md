@@ -13,8 +13,8 @@
 ## 获取与安装
 
 ```powershell
-git clone https://github.com/PhenolBlue/wlt_autoscript.git
-cd wlt_autoscript
+git clone https://github.com/PhenolBlue/ustc-wlt-autologin.git
+cd ustc-wlt-autologin
 ```
 
 或直接下载仓库 ZIP 解压到任意本地目录。
