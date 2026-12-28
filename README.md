@@ -10,7 +10,7 @@
   - **USTC HTTPS 锚点辅助校验**：对外网不可达场景下，强制对 `zczx.ustc.edu.cn` / `netfee.ustc.edu.cn` 执行直连 IPv4 + 严格 OS X.509 证书链校验（绝不忽略证书错误），辅助排除常见离线公共 Wi-Fi 强制门户。
   - **目标域名与 IP 固定**：`wlt.ustc.edu.cn` 解析结果必须位于 `allowed_wlt_ips`（默认 `202.38.64.59`），拦截 DNS 劫持；禁止 HTTP 自动重定向。
   - **登录页结构与校内 IP 段校验**：必须完整匹配网络通 POST 表单、隐藏字段 `ip`、`cmd=login`、`一键上网`按钮及 USTC 标识，且提取出的客户端 IP 必须属于 USTC 校园网 IPv4 网段，否则严禁提交凭据。
-  - **严格类型校验与 Fail-Closed**：`require_campus_anchor` 仅接受 JSON 原生布尔值；可选的 `allowed_gateway_ips` 与 `allowed_wifi_ssids` 严格区分“字段缺失 / 显式 `[]`（不启用）”与“类型错误 / 全部条目无效（Fail-Closed 禁止提交凭据）”，不会因配置错误静默失效。
+  - **严格类型校验与 Fail-Closed**：`require_campus_anchor` 仅接受 JSON 原生布尔值；可选的 `allowed_gateway_ips` 与 `allowed_wifi_ssids` 严格区分“字段缺失 / 显式 `[]`（不启用）”与“类型错误 / 全部条目无效（Fail-Closed 禁止提交凭据）”，多次规范化具备幂等性，且未修正无效白名单前 `Save-Config` 拒绝保存，不会静默降级为 `[]`。
 - **防 IPv6 假在线 & 防代理干扰**：连通性探测强制直连公网 IPv4 探测点（绕过系统代理、拒绝非公网 IP、校验 HTTP 204 空响应体或精确文本）。
 - **本地加密保存 & 日志脱敏**：密码通过 Windows DPAPI（当前用户作用域）加密写入本地 `config.json`（使用 `[NullString]::Value` 原子替换 + 仅操作 DACL 收紧文件权限，免管理员权限），日志自动脱敏用户名、密钥、会话标识与客户端 IP 末段。
 - **版本追踪与高可靠后台常驻**：启动日志与 `-Status` 均显示实际运行进程的版本号与源码 SHA-256，自动对比磁盘最新脚本哈希防“改了文件但旧进程还在跑”；按规范路径隔离单实例 Mutex 与进程识别、支持 `AbandonedMutex` 自愈、指数退避、认证错误冷却不因网络抖动被绕过、配置热加载。
@@ -103,7 +103,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run_tests.ps1
 | `max_retry_interval_seconds` | `120` | 连续失败时的指数退避上限（秒，最大 1800） |
 | `pending_verify_seconds` | `10` | 服务端受理但外网尚未连通时的等待轮询时长（秒，3–60，期间不重复提交凭据） |
 | `pending_verify_poll_seconds` | `2` | 等待生效期间的轮询间隔（秒，1–10） |
-| `auth_error_cooldown_seconds` | `300` | 账号或密码报错时的冷却间隔（秒，最小 60）；仅在冷却到期、凭据实际修改或自身认证成功后解除，不受短暂联网恢复/网络抖动/普通配置修改影响 |
+| `auth_error_cooldown_seconds` | `300` | 账号或密码报错时的冷却间隔（秒，最小 60）；仅在冷却到期、当前模式下实际生效凭据/登录参数修改（`oneclick` 模式含 `username`/`password`/`password_encrypted`/`mode`，不含未使用的 `type`/`exp`；`set` 模式额外含 `type`/`exp`）或自身认证成功后解除，不受短暂联网恢复/网络抖动/无关配置修改影响 |
 | `http_timeout_ms` | `2500` | 单次 HTTP/TLS/DNS 探测超时（毫秒，1000–15000） |
 
 ## 文件一览

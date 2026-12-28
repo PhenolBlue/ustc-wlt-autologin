@@ -63,7 +63,7 @@ try {
 } catch {
 }
 
-$ScriptVersion = "2.2.0"
+$ScriptVersion = "2.3.0"
 $ScriptPathRaw = if (-not [string]::IsNullOrEmpty($MyInvocation.MyCommand.Path)) {
     $MyInvocation.MyCommand.Path
 } else {
@@ -540,6 +540,23 @@ function Parse-OptionalAllowlist {
     return [pscustomobject]@{ Status = "Enforced"; Items = @($valid.ToArray()); Reason = "" }
 }
 
+function Clear-InvalidOptionalPin {
+    <#
+    .SYNOPSIS
+        在用户明确确认关闭某项可选白名单限制时，将其显式重置为 Disabled（空数组 []）。
+    #>
+    param(
+        [System.Collections.IDictionary]$Config,
+        [ValidateSet("allowed_gateway_ips", "allowed_wifi_ssids")]
+        [string]$Name
+    )
+    $Config[$Name] = @()
+    $pinStatus = Get-ObjProp -Obj $Config -Name "_pin_status" -Default $null
+    if ($pinStatus -is [System.Collections.IDictionary]) {
+        $pinStatus[$Name] = [pscustomobject]@{ Status = "Disabled"; Items = @(); Reason = "" }
+    }
+}
+
 function Normalize-Config {
     param(
         [System.Collections.IDictionary]$Config,
@@ -586,11 +603,25 @@ function Normalize-Config {
     $Config.allowed_wlt_hosts = @(ConvertTo-StrictStringArray -Value $Config.allowed_wlt_hosts -Default $defaults.allowed_wlt_hosts -Name "allowed_wlt_hosts" -ItemValidator { param($s) $s -match '^[a-zA-Z0-9\.\-]+$' } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
     $Config.allowed_wlt_ips = @(ConvertTo-StrictStringArray -Value $Config.allowed_wlt_ips -Default $defaults.allowed_wlt_ips -Name "allowed_wlt_ips" -ItemValidator { param($s) $null -ne (ConvertTo-UInt64IPv4 -IpString $s) } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
     $Config.allowed_client_cidrs = @(ConvertTo-StrictStringArray -Value $Config.allowed_client_cidrs -Default $defaults.allowed_client_cidrs -Name "allowed_client_cidrs" -ItemValidator { param($s) Test-ValidIPv4Cidr -Cidr $s -MinPrefix 8 -MaxPrefix 32 } -AllowEmpty $false -Warnings $warnings | Where-Object { $null -ne $_ })
+    $prevPinStatus = Get-ObjProp -Obj $Config -Name "_pin_status" -Default $null
+    $prevGwMeta = if ($null -ne $prevPinStatus) { Get-ObjProp -Obj $prevPinStatus -Name "allowed_gateway_ips" -Default $null } else { $null }
+    $prevSsidMeta = if ($null -ne $prevPinStatus) { Get-ObjProp -Obj $prevPinStatus -Name "allowed_wifi_ssids" -Default $null } else { $null }
+
     $gwPresent = if ($null -ne $PresentKeys) { [bool]$PresentKeys["allowed_gateway_ips"] } else { $Config.Contains("allowed_gateway_ips") -and (@($Config.allowed_gateway_ips).Count -gt 0 -or -not ($Config.allowed_gateway_ips -is [System.Array])) }
     $ssidPresent = if ($null -ne $PresentKeys) { [bool]$PresentKeys["allowed_wifi_ssids"] } else { $Config.Contains("allowed_wifi_ssids") -and (@($Config.allowed_wifi_ssids).Count -gt 0 -or -not ($Config.allowed_wifi_ssids -is [System.Array])) }
 
-    $gwParsed = Parse-OptionalAllowlist -Value $Config.allowed_gateway_ips -IsPresent $gwPresent -Name "allowed_gateway_ips" -ItemValidator { param($s) $null -ne (ConvertTo-UInt64IPv4 -IpString $s) } -Warnings $warnings
-    $ssidParsed = Parse-OptionalAllowlist -Value $Config.allowed_wifi_ssids -IsPresent $ssidPresent -Name "allowed_wifi_ssids" -ItemValidator $null -Warnings $warnings
+    # 幂等保护：若先前已判定 InvalidFailClosed 且当前字段仍是上次规范化留下的空数组（用户尚未修正），保持 InvalidFailClosed 不丢失
+    if ($null -eq $PresentKeys -and $null -ne $prevGwMeta -and $prevGwMeta.Status -eq "InvalidFailClosed" -and ($Config.allowed_gateway_ips -is [System.Array]) -and (@($Config.allowed_gateway_ips).Count -eq 0)) {
+        $gwParsed = $prevGwMeta
+    } else {
+        $gwParsed = Parse-OptionalAllowlist -Value $Config.allowed_gateway_ips -IsPresent $gwPresent -Name "allowed_gateway_ips" -ItemValidator { param($s) $null -ne (ConvertTo-UInt64IPv4 -IpString $s) } -Warnings $warnings
+    }
+
+    if ($null -eq $PresentKeys -and $null -ne $prevSsidMeta -and $prevSsidMeta.Status -eq "InvalidFailClosed" -and ($Config.allowed_wifi_ssids -is [System.Array]) -and (@($Config.allowed_wifi_ssids).Count -eq 0)) {
+        $ssidParsed = $prevSsidMeta
+    } else {
+        $ssidParsed = Parse-OptionalAllowlist -Value $Config.allowed_wifi_ssids -IsPresent $ssidPresent -Name "allowed_wifi_ssids" -ItemValidator $null -Warnings $warnings
+    }
 
     $Config.allowed_gateway_ips = @($gwParsed.Items | Where-Object { $null -ne $_ })
     $Config.allowed_wifi_ssids = @($ssidParsed.Items | Where-Object { $null -ne $_ })
@@ -722,6 +753,17 @@ function Save-Config {
         [System.Collections.IDictionary]$Config,
         [string]$Path
     )
+    # 严禁将无效的可选安全白名单（InvalidFailClosed）静默持久化为空数组 []（即关闭限制）
+    $pinStatus = Get-ObjProp -Obj $Config -Name "_pin_status" -Default $null
+    if ($null -ne $pinStatus) {
+        foreach ($pinKey in @("allowed_gateway_ips", "allowed_wifi_ssids")) {
+            $meta = Get-ObjProp -Obj $pinStatus -Name $pinKey -Default $null
+            if ($null -ne $meta -and $meta.Status -eq "InvalidFailClosed") {
+                throw "拒绝保存配置：$($meta.Reason)。请先修正 $pinKey 为合法数组，或明确将其重置为 [] 后再保存。"
+            }
+        }
+    }
+
     $parentDir = Split-Path -Parent $Path
     if (-not [string]::IsNullOrEmpty($parentDir) -and -not (Test-Path $parentDir)) {
         New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
@@ -1531,6 +1573,20 @@ function Start-InteractiveConfigure {
         }
     }
 
+    $pinStatus = Get-ObjProp -Obj $cfg -Name "_pin_status" -Default $null
+    if ($null -ne $pinStatus) {
+        foreach ($pinKey in @("allowed_gateway_ips", "allowed_wifi_ssids")) {
+            $meta = Get-ObjProp -Obj $pinStatus -Name $pinKey -Default $null
+            if ($null -ne $meta -and $meta.Status -eq "InvalidFailClosed") {
+                Write-Host "[警告] 检测到现有配置中的 $pinKey 无效：$($meta.Reason)" -ForegroundColor Red
+                $resetAns = Read-Host "是否明确将 $pinKey 重置为 []（不启用该白名单）？选 N 将拒绝保存以便您手动修正 (y/N)"
+                if ($resetAns -match '^(?i)y(es)?$') {
+                    Clear-InvalidOptionalPin -Config $cfg -Name $pinKey
+                }
+            }
+        }
+    }
+
     $curGws = @(Get-CurrentDefaultGateways)
     if ($curGws.Count -gt 0) {
         $gwHint = $curGws[0]
@@ -1948,10 +2004,17 @@ function Show-Status {
 function Get-CredentialFingerprint {
     <#
     .SYNOPSIS
-        计算当前配置中凭据与登录参数的不可逆 SHA-256 指纹，用于区分“凭据变更”与“普通配置变更”。
+        计算当前登录模式下实际生效凭据与登录参数的不可逆 SHA-256 指纹：
+        - oneclick 模式仅纳入 username / password / password_encrypted / mode（不纳入未使用的 type、exp）；
+        - set 模式纳入 username / password / password_encrypted / mode / type / exp。
     #>
     param([System.Collections.IDictionary]$Config)
-    $raw = "$([string]$Config.username)|$([string]$Config.password)|$([string]$Config.password_encrypted)|$([string]$Config.mode)|$([string]$Config.type)|$([string]$Config.exp)"
+    $modeStr = if ($Config.mode -is [string]) { $Config.mode.Trim().ToLowerInvariant() } else { "oneclick" }
+    $raw = if ($modeStr -eq "set") {
+        "$([string]$Config.username)|$([string]$Config.password)|$([string]$Config.password_encrypted)|set|$([string]$Config.type)|$([string]$Config.exp)"
+    } else {
+        "$([string]$Config.username)|$([string]$Config.password)|$([string]$Config.password_encrypted)|oneclick"
+    }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($raw)

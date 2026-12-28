@@ -359,6 +359,46 @@ try {
     $pinPartialMismatch = Invoke-PinCase '{"allowed_gateway_ips": ["192.0.2.10", "bad-ip"]}' -GwFn { @("192.0.2.99") }
     Assert-Test ($pinPartialMatch.Passed -and (-not $pinPartialMismatch.Passed)) "S4.4c 部分条目无效时告警忽略非法项并仍对有效项强制校验"
 
+    # S4.4d: Idempotence across repeated Normalize-Config calls + Save-Config refusal + repair flow
+    $idemOk = $true
+    $idemDetail = ""
+    foreach ($idemJson in @('{"allowed_wifi_ssids": "CampusWiFi"}', '{"allowed_gateway_ips": ["999.999.1.1"]}')) {
+        $pIdem = Join-Path $TempRoot ("idem_" + [guid]::NewGuid().ToString("N") + ".json")
+        [System.IO.File]::WriteAllText($pIdem, $idemJson, (New-Object System.Text.UTF8Encoding($false)))
+        $cIdem = Load-Config -Path $pIdem
+        $r1 = Test-OptionalLocalNetworkPins -Config $cIdem -GetGatewaysFn $mockGw -GetSsidFn $mockSsid
+        $cIdem = Normalize-Config -Config $cIdem
+        $r2 = Test-OptionalLocalNetworkPins -Config $cIdem -GetGatewaysFn $mockGw -GetSsidFn $mockSsid
+        $cIdem = Normalize-Config -Config $cIdem
+        $r3 = Test-OptionalLocalNetworkPins -Config $cIdem -GetGatewaysFn $mockGw -GetSsidFn $mockSsid
+
+        $saveRefused = $false
+        try { Save-Config -Config $cIdem -Path $pIdem } catch { $saveRefused = $true }
+        $afterRefuseRaw = [System.IO.File]::ReadAllText($pIdem, [System.Text.Encoding]::UTF8)
+        $cReload = Load-Config -Path $pIdem
+        $r4 = Test-OptionalLocalNetworkPins -Config $cReload -GetGatewaysFn $mockGw -GetSsidFn $mockSsid
+
+        if ($r1.Passed -or $r2.Passed -or $r3.Passed -or (-not $saveRefused) -or ($afterRefuseRaw -ne $idemJson) -or $r4.Passed) {
+            $idemOk = $false
+            $idemDetail = "Json=$idemJson r1=$($r1.Passed) r2=$($r2.Passed) r3=$($r3.Passed) saveRefused=$saveRefused r4=$($r4.Passed)"
+            break
+        }
+    }
+    Assert-Test $idemOk "S4.4d 多次 Normalize-Config 保持 Fail-Closed 幂等，且未修正前 Save-Config 拒绝保存并保持原文件完整" $idemDetail
+
+    # S4.4e: Wizard repair chain (invalid -> explicit Clear-InvalidOptionalPin OR valid IP fix -> Normalize -> Save -> Reload)
+    $pWiz = Join-Path $TempRoot ("wiz_" + [guid]::NewGuid().ToString("N") + ".json")
+    [System.IO.File]::WriteAllText($pWiz, '{"allowed_gateway_ips": ["999.999.1.1"], "allowed_wifi_ssids": "BadString"}', (New-Object System.Text.UTF8Encoding($false)))
+    $cWiz = Load-Config -Path $pWiz
+    Clear-InvalidOptionalPin -Config $cWiz -Name "allowed_wifi_ssids"
+    $cWiz.allowed_gateway_ips = @("192.0.2.10")
+    $cWiz = Normalize-Config -Config $cWiz
+    Save-Config -Config $cWiz -Path $pWiz
+    $cWizReload = Load-Config -Path $pWiz
+    $wizMatch    = Test-OptionalLocalNetworkPins -Config $cWizReload -GetGatewaysFn { @("192.0.2.10") } -GetSsidFn { "AnySSID" }
+    $wizMismatch = Test-OptionalLocalNetworkPins -Config $cWizReload -GetGatewaysFn { @("192.0.2.99") } -GetSsidFn { "AnySSID" }
+    Assert-Test ($wizMatch.Passed -and (-not $wizMismatch.Passed)) "S4.4e 配置向导修正链路（显式重置无效项 + 填入合法网关）保存重载后正确生效"
+
     # ------------------------------------------------------------------
     # Suite 5: Direct Production Get-DaemonProcesses Coverage (0, 1, 2 + Noise)
     # ------------------------------------------------------------------
@@ -632,16 +672,38 @@ try {
         -NowUtc ($t0.AddSeconds(60))
     Assert-Test (($rAuth30.Action -eq "Online") -and ($rAuth60.Action -eq "AuthCooldownSkip") -and ($script:authLoginCalls -eq 1) -and ($rAuth60.SleepSeconds -eq 240)) "S11.2 短暂联网恢复后再次断网仍维持认证冷却（调用次数=1，剩余 240s）"
 
-    # T=90: Ordinary config change (interval changed, credentials unchanged) -> MUST NOT clear cooldown!
+    # T=90: Ordinary config change (interval + unused type/exp in oneclick mode) -> MUST NOT clear cooldown!
     $cfgOrdChange = Get-DefaultConfig
+    $cfgOrdChange.mode = "oneclick"
     $cfgOrdChange.username = "dummy_user"; $cfgOrdChange.password = "wrong_pass"
     $cfgOrdChange.check_interval_seconds = 30
+    $cfgOrdChange.type = 3
+    $cfgOrdChange.exp = 3600
     $syncOrd = Sync-DaemonConfigChange -State $stAuth -NewConfig $cfgOrdChange
     $rAuth90 = Invoke-DaemonStep -Config $cfgOrdChange -State $stAuth `
         -CheckOnlineFn { param($c) $false } `
         -LoginFn { param($c) $script:authLoginCalls++ } `
         -NowUtc ($t0.AddSeconds(90))
-    Assert-Test ((-not $syncOrd.CooldownCleared) -and ($rAuth90.Action -eq "AuthCooldownSkip") -and ($script:authLoginCalls -eq 1)) "S11.3 普通配置变更（非凭据）不提前解除认证冷却"
+    Assert-Test ((-not $syncOrd.CooldownCleared) -and ($rAuth90.Action -eq "AuthCooldownSkip") -and ($script:authLoginCalls -eq 1)) "S11.3a oneclick 模式下修改普通配置及未生效的 type/exp 均不解除认证冷却"
+
+    # Switching login mode (oneclick -> set) OR modifying type/exp in set mode DOES clear cooldown; modifying interval in set mode does NOT
+    $cfgModeSwitch = Get-DefaultConfig
+    $cfgModeSwitch.mode = "set"; $cfgModeSwitch.type = 0; $cfgModeSwitch.exp = 0
+    $cfgModeSwitch.username = "dummy_user"; $cfgModeSwitch.password = "wrong_pass"
+    $stMode = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 1; AuthCooldownUntilUtc = $t0.AddSeconds(300); AuthCooldownCredHash = (Get-CredentialFingerprint -Config $cfgAuth) }
+    $syncMode = Sync-DaemonConfigChange -State $stMode -NewConfig $cfgModeSwitch
+
+    $stSetMode = @{ WasOffline = $false; FirstCheck = $false; ConsecutiveFailures = 1; AuthCooldownUntilUtc = $t0.AddSeconds(300); AuthCooldownCredHash = (Get-CredentialFingerprint -Config $cfgModeSwitch) }
+    $cfgSetIntervalOnly = Get-DefaultConfig
+    $cfgSetIntervalOnly.mode = "set"; $cfgSetIntervalOnly.type = 0; $cfgSetIntervalOnly.exp = 0; $cfgSetIntervalOnly.check_interval_seconds = 60
+    $cfgSetIntervalOnly.username = "dummy_user"; $cfgSetIntervalOnly.password = "wrong_pass"
+    $syncSetNoClear = Sync-DaemonConfigChange -State $stSetMode -NewConfig $cfgSetIntervalOnly
+
+    $cfgSetTypeChange = Get-DefaultConfig
+    $cfgSetTypeChange.mode = "set"; $cfgSetTypeChange.type = 1; $cfgSetTypeChange.exp = 0
+    $cfgSetTypeChange.username = "dummy_user"; $cfgSetTypeChange.password = "wrong_pass"
+    $syncSetClear = Sync-DaemonConfigChange -State $stSetMode -NewConfig $cfgSetTypeChange
+    Assert-Test ($syncMode.CooldownCleared -and (-not $syncSetNoClear.CooldownCleared) -and $syncSetClear.CooldownCleared) "S11.3b 切换登录模式及 set 模式下修改生效参数(type/exp)可解除冷却，set 模式修改无关配置不解除冷却"
 
     # T=120: Credential change -> DOES clear cooldown immediately!
     $cfgCredChange = Get-DefaultConfig
