@@ -1,0 +1,30 @@
+{
+  "username": "",
+  "password": "",
+  "password_encrypted": "",
+  "mode": "oneclick",
+  "type": 0,
+  "exp": 0,
+  "wlt_url": "http://wlt.ustc.edu.cn/cgi-bin/ip",
+  "wlt_fallback_url": "http://202.38.64.59/cgi-bin/ip",
+  "check_interval_seconds": 15,
+  "retry_interval_seconds": 5,
+  "auth_error_cooldown_seconds": 300,
+  "http_timeout_ms": 2500,
+  "max_log_size_kb": 512,
+  "check_endpoints": [
+    {
+      "url": "http://connect.rom.miui.com/generate_204",
+      "expected_status": 204
+    },
+    {
+      "url": "http://connectivitycheck.platform.hicloud.com/generate_204",
+      "expected_status": 204
+    },
+    {
+      "url": "http://www.msftconnecttest.com/connecttest.txt",
+      "expected_status": 200,
+      "expected_contains": "Microsoft Connect Test"
+    }
+  ]
+}
